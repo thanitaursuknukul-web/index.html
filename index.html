@@ -338,6 +338,9 @@
             <button id="resetSampleBtn" type="button" class="mt-2 w-full text-[11px] text-slate-400 hover:text-orange-300 underline transition">
               รีเซ็ตกลับเป็นชุดข้อมูลเริ่มต้น
             </button>
+            <button id="copyEmbeddedHtmlBtn" type="button" class="mt-2 w-full py-1.5 px-2.5 rounded-lg text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition">
+              คัดลอกโค้ดฝังข้อมูลล่าสุด (ไปวางใน GitHub)
+            </button>
           </div>
           <div id="viewerNoticeBox" class="hidden p-2.5 rounded-lg bg-[#0b1322] border border-sky-500/20 text-[11px] text-sky-200 leading-relaxed">
             กำลังแสดง Dashboard ข้อมูลล่าสุดที่อัปโหลดไว้ — สามารถดูตัวเลข กราฟ และใช้ตัวกรองได้ทั้งบนมือถือและคอมพิวเตอร์
@@ -366,7 +369,7 @@
             </div>
             <label class="flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer select-none">
               <input id="ghUseIndexRootCheckbox" type="checkbox" checked class="rounded border-[#223352] bg-[#090f1c] text-orange-500 focus:ring-0" />
-              <span>ใช้ลิงก์โฟลเดอร์หลัก (<span class="font-mono text-slate-300">/repo/</span>) สำหรับไฟล์ <span class="font-mono text-slate-300">index.html</span></span>
+              <span>ใช้ลิงก์โฟลเดอร์หลัก (<span class="font-mono text-slate-300">/repo/</span>) — ต้องมีไฟล์ชื่อ <span class="font-mono text-emerald-300">index.html</span> ใน Repo</span>
             </label>
             <button id="applyGitHubPagesUrlBtn" type="button" class="w-full py-1.5 px-2.5 rounded-lg text-[10px] font-bold bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/35 transition">
               สร้างลิงก์ GitHub Pages อัตโนมัติ
@@ -1416,6 +1419,71 @@
       }
     }
 
+    const WINDOW_DB_STORAGE_KEY = 'BRANCH_SALES_DB_V3_WINDOW_SNAPSHOT';
+
+    function persistRowsToWindowName(rows, sourceLabel = 'Uploaded DB') {
+      try {
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        const payload = JSON.stringify({
+          sourceLabel,
+          savedAt: new Date().toISOString(),
+          rows: rows.map((r) => [
+            r.fy || '',
+            Number(r.monthIdx) || 4,
+            r.subtrade || 'Unspecified',
+            r.areaSalesIn || 'Unspecified',
+            r.ssn || 'Unspecified',
+            r.province || 'Unspecified',
+            r.areaAccount || 'Unspecified',
+            Number(r.actualSales) || 0,
+            Number(r.targetSales) || 0,
+          ]),
+        });
+        window.name = `${WINDOW_DB_STORAGE_KEY}:${payload}`;
+      } catch (_err) {
+        // Ignore if window.name size limit is exceeded on very large datasets
+      }
+    }
+
+    function restoreRowsFromWindowName() {
+      try {
+        const raw = String(window.name || '');
+        const prefix = `${WINDOW_DB_STORAGE_KEY}:`;
+        if (!raw.startsWith(prefix)) return null;
+        const parsed = JSON.parse(raw.slice(prefix.length));
+        if (!parsed || !Array.isArray(parsed.rows) || parsed.rows.length === 0) return null;
+
+        const restored = parsed.rows
+          .map((item) => {
+            if (!Array.isArray(item)) return null;
+            const monthIdx = Number(item[1]) || 4;
+            const meta = getMonthMeta(monthIdx);
+            return {
+              sheet: 'db',
+              fy: String(item[0] || 'FY2026'),
+              monthIdx,
+              monthLabel: meta.label,
+              subtrade: String(item[2] || 'Unspecified'),
+              areaSalesIn: String(item[3] || 'Unspecified'),
+              ssn: String(item[4] || 'Unspecified'),
+              province: String(item[5] || 'Unspecified'),
+              areaAccount: String(item[6] || 'Unspecified'),
+              actualSales: Number(item[7]) || 0,
+              targetSales: Number(item[8]) || 0,
+            };
+          })
+          .filter(Boolean);
+
+        if (restored.length === 0) return null;
+        return {
+          rows: restored,
+          sourceLabel: parsed.sourceLabel || 'Uploaded DB',
+        };
+      } catch (_err) {
+        return null;
+      }
+    }
+
     function applyAccessModeUI() {
       const adminControls = document.getElementById('adminUploadControls');
       const viewerNotice = document.getElementById('viewerNoticeBox');
@@ -2296,6 +2364,7 @@
             state.dbRows = parsedRows;
             state.isCustomData = true;
             latestSessionDbSnapshot = cloneDbRows(parsedRows);
+            persistRowsToWindowName(parsedRows, isExcel ? 'Excel (db)' : 'CSV (db)');
 
             const sortedFYs = sortFYLabels(parsedRows.map((r) => r.fy));
             const latestFY = sortedFYs[sortedFYs.length - 1];
@@ -2457,6 +2526,59 @@
         copyTextFallback(val, 'ลิงก์สำหรับดูและอัปเดตข้อมูล');
       });
 
+      document.getElementById('copyEmbeddedHtmlBtn')?.addEventListener('click', () => {
+        try {
+          const rowsToEmbed = Array.isArray(latestSessionDbSnapshot) && latestSessionDbSnapshot.length > 0
+            ? latestSessionDbSnapshot
+            : state.dbRows;
+          if (!Array.isArray(rowsToEmbed) || rowsToEmbed.length === 0) {
+            showToast('ไม่มีข้อมูลชีท db สำหรับฝังในโค้ด', true);
+            return;
+          }
+
+          const compactRecords = rowsToEmbed.map((r) => ({
+            fy: r.fy,
+            monthIdx: r.monthIdx,
+            subtrade: r.subtrade,
+            areaSalesIn: r.areaSalesIn,
+            ssn: r.ssn,
+            province: r.province,
+            areaAccount: r.areaAccount,
+            Result: r.actualSales,
+            Target: r.targetSales,
+          }));
+
+          const fullHtml = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+          const markerStart = 'const EMBEDDED_DB_RECORDS = [';
+          const markerEnd = '];';
+          const startIdx = fullHtml.indexOf(markerStart);
+          const endIdx = startIdx !== -1 ? fullHtml.indexOf(markerEnd, startIdx) : -1;
+
+          let exportedHtml = fullHtml;
+          if (startIdx !== -1 && endIdx !== -1) {
+            const serialized = JSON.stringify(compactRecords);
+            exportedHtml =
+              fullHtml.slice(0, startIdx + markerStart.length) +
+              serialized +
+              fullHtml.slice(endIdx);
+          }
+
+          const tempArea = document.createElement('textarea');
+          tempArea.value = exportedHtml;
+          tempArea.setAttribute('readonly', '');
+          tempArea.style.position = 'fixed';
+          tempArea.style.opacity = '0';
+          document.body.appendChild(tempArea);
+          tempArea.select();
+          document.execCommand('copy');
+          document.body.removeChild(tempArea);
+
+          showToast(`คัดลอกโค้ดที่ฝังข้อมูลล่าสุด (${compactRecords.length.toLocaleString('en-US')} แถว) แล้ว นำไปวางทับใน index.html บน GitHub ได้เลย`);
+        } catch (err) {
+          showToast(`คัดลอกโค้ดฝังข้อมูลไม่สำเร็จ: ${err.message}`, true);
+        }
+      });
+
       window.addEventListener('resize', () => {
         renderMonthlyTrajectory(getDimensionFilteredRows());
       });
@@ -2466,6 +2588,12 @@
       try {
         if (state.dbRows.length > 0) {
           document.getElementById('dataSourceBadge').textContent = 'Embedded DB';
+        }
+        const restoredWindowDb = restoreRowsFromWindowName();
+        if (restoredWindowDb && restoredWindowDb.rows.length > 0) {
+          latestSessionDbSnapshot = cloneDbRows(restoredWindowDb.rows);
+          const badge = document.getElementById('dataSourceBadge');
+          if (badge) badge.textContent = restoredWindowDb.sourceLabel;
         }
         applyLatestSessionSnapshotIfAvailable();
         applyAccessModeUI();
