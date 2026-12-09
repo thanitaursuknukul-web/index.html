@@ -20,6 +20,7 @@
     const initialToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : '';
 
     const DEFAULT_SYNC_ENDPOINT = 'https://kvdb.io/branch-sales-v3-thanita/';
+    const DEFAULT_APPS_SCRIPT_URL = 'https://script.google.com/a/macros/lixil.com/s/AKfycby78C3GjFr31p2qaqsZM22hnLsh-usCoKVtT5nqeAfXnSXKGu1gywa6iCDW5GmPyuYchQ/exec';
 
     let cloudDb = null;
     let cloudAuth = null;
@@ -41,12 +42,289 @@
       return 'thanita_branch_sales_v3_latest';
     }
 
-    function getSharedDbDocRef() {
-      if (!cloudDb || !cloudUser) return null;
-      return doc(cloudDb, 'artifacts', appId, 'public', 'data', 'branch_sales_db', getSyncBucketKey());
+    function getAppsScriptUrl() {
+      try {
+        const inp = document.getElementById('appsScriptUrlInput');
+        const val = inp ? String(inp.value || '').trim() : '';
+        if (val) return val;
+      } catch (_e) {}
+      try {
+        const params = new URLSearchParams(window.location.search || '');
+        const gasParam = String(params.get('gas') || params.get('script') || '').trim();
+        if (gasParam) return gasParam;
+      } catch (_e) {}
+      return DEFAULT_APPS_SCRIPT_URL;
+    }
+
+    function extractRowsFromAppsScriptPayload(rawPayload) {
+      if (!rawPayload) return [];
+
+      // Case 1: Payload already contains compactRows or rows array
+      const candidateArray = Array.isArray(rawPayload)
+        ? rawPayload
+        : Array.isArray(rawPayload.compactRows)
+          ? rawPayload.compactRows
+          : Array.isArray(rawPayload.rows)
+            ? rawPayload.rows
+            : Array.isArray(rawPayload.data)
+              ? rawPayload.data
+              : null;
+
+      if (candidateArray && candidateArray.length > 0) {
+        if (Array.isArray(candidateArray[0])) {
+          // Could be a 2D sheet matrix with header row OR compact tuple array
+          const firstRow = candidateArray[0].map((c) => String(c ?? '').trim().toLowerCase());
+          const looksLikeHeader = firstRow.some((c) =>
+            ['fy', 'month', 'subtrade', 'area', 'ssn', 'province', 'result', 'target', 'sales'].some((k) => c.includes(k))
+          );
+          if (looksLikeHeader) {
+            return parseSyncMatrixRows(candidateArray);
+          }
+          return decodeCloudRows({ compactRows: candidateArray });
+        }
+
+        if (typeof candidateArray[0] === 'object') {
+          const keys = Array.from(
+            candidateArray.reduce((set, obj) => {
+              if (obj && typeof obj === 'object') {
+                Object.keys(obj).forEach((k) => set.add(k));
+              }
+              return set;
+            }, new Set())
+          );
+          const matrix = [
+            keys,
+            ...candidateArray.map((obj) => keys.map((k) => (obj && obj[k] !== undefined ? obj[k] : ''))),
+          ];
+          return parseSyncMatrixRows(matrix);
+        }
+      }
+
+      // Case 2: Payload contains sheet `db` map or csv text
+      if (rawPayload && typeof rawPayload === 'object') {
+        if (rawPayload.sheets && typeof rawPayload.sheets === 'object') {
+          const dbSheetData = rawPayload.sheets.db || rawPayload.sheets.DB;
+          if (Array.isArray(dbSheetData) && dbSheetData.length > 0) {
+            return extractRowsFromAppsScriptPayload(dbSheetData);
+          }
+        }
+        if (typeof rawPayload.csv === 'string' && rawPayload.csv.trim()) {
+          return parseSyncCsvText(rawPayload.csv);
+        }
+      }
+
+      if (typeof rawPayload === 'string' && rawPayload.trim()) {
+        const trimmed = rawPayload.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            return extractRowsFromAppsScriptPayload(JSON.parse(trimmed));
+          } catch (_e) {}
+        }
+        return parseSyncCsvText(trimmed);
+      }
+
+      return [];
+    }
+
+    function parseSyncCsvText(csvText) {
+      const lines = String(csvText || '')
+        .replace(/^\uFEFF/, '')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      if (lines.length < 2) return [];
+      const matrix = lines.map((line) => {
+        const cols = [];
+        let cur = '';
+        let q = false;
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          const nx = line[i + 1];
+          if (ch === '"') {
+            if (q && nx === '"') {
+              cur += '"';
+              i++;
+            } else {
+              q = !q;
+            }
+          } else if (ch === ',' && !q) {
+            cols.push(cur.trim());
+            cur = '';
+          } else {
+            cur += ch;
+          }
+        }
+        cols.push(cur.trim());
+        return cols;
+      });
+      return parseSyncMatrixRows(matrix);
+    }
+
+    function parseSyncMatrixRows(matrix) {
+      if (!Array.isArray(matrix) || matrix.length < 2) return [];
+      const headers = matrix[0].map((h) => String(h ?? '').toLowerCase().replace(/[^a-z0-9]/g, ''));
+      const findIdx = (list) => {
+        for (const key of list) {
+          const exact = headers.indexOf(key);
+          if (exact !== -1) return exact;
+        }
+        for (const key of list) {
+          const part = headers.findIndex((h) => h && h.includes(key));
+          if (part !== -1) return part;
+        }
+        return -1;
+      };
+
+      const iFY = findIdx(['fy', 'fyy', 'fiscalyear', 'year']);
+      const iMonth = findIdx(['month', 'monthidx', 'mth', 'period', 'date', 'ym']);
+      const iSubtrade = findIdx(['subtrade', 'channel', 'trade']);
+      const iAreaIn = findIdx(['areabysalesin', 'areasalesin', 'salesin', 'region', 'area']);
+      const iSSN = findIdx(['ssn', 'branch', 'store', 'code']);
+      const iProv = findIdx(['province', 'prov', 'city']);
+      const iAreaAcc = findIdx(['areabyaccount', 'areaaccount', 'account']);
+      const iTarget = findIdx(['target', 'targetsales', 'quota', 'budget']);
+      const iActual = findIdx(['result', 'actualsales', 'salesout', 'actual', 'sales', 'amount']);
+      const actualCol = iActual !== -1 ? iActual : headers.findIndex((_, idx) => idx !== iTarget && Number.isFinite(Number(matrix[1][idx])));
+      if (actualCol === -1) return [];
+
+      const toNum = (v) => {
+        if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+        const n = parseFloat(String(v ?? '').replace(/,/g, '').replace(/[^0-9.-]/g, ''));
+        return Number.isFinite(n) ? n : 0;
+      };
+
+      const toMonth = (v) => {
+        if (v === null || v === undefined || String(v).trim() === '') return 4;
+        if (typeof v === 'number' && v >= 1 && v <= 12) return Math.round(v);
+        const s = String(v).trim().toLowerCase();
+        const ym = s.match(/(?:19|20)\d{2}[-/]?([01]\d)/);
+        if (ym) {
+          const m = parseInt(ym[1], 10);
+          if (m >= 1 && m <= 12) return m;
+        }
+        const names = {
+          jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+          jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+        };
+        for (const [k, idx] of Object.entries(names)) {
+          if (s.startsWith(k)) return idx;
+        }
+        const num = parseInt(s.replace(/\D/g, ''), 10);
+        return num >= 1 && num <= 12 ? num : 4;
+      };
+
+      const out = [];
+      for (let r = 1; r < matrix.length; r++) {
+        const row = matrix[r];
+        if (!Array.isArray(row) || row.length === 0) continue;
+        const actualSales = toNum(row[actualCol]);
+        const targetSales = iTarget >= 0 ? toNum(row[iTarget]) : 0;
+        const rawFY = iFY >= 0 ? String(row[iFY] ?? '').trim() : '';
+        const fy = rawFY ? (/^fy/i.test(rawFY) ? rawFY.toUpperCase() : `FY${rawFY}`) : 'FY2026';
+        const monthIdx = iMonth >= 0 ? toMonth(row[iMonth]) : 4;
+        const meta = typeof getMonthMeta === 'function' ? getMonthMeta(monthIdx) : { label: 'Apr' };
+        out.push({
+          sheet: 'db',
+          fy,
+          monthIdx,
+          monthLabel: meta.label,
+          subtrade: iSubtrade >= 0 && String(row[iSubtrade] ?? '').trim() ? String(row[iSubtrade]).trim() : 'Unspecified',
+          areaSalesIn: iAreaIn >= 0 && String(row[iAreaIn] ?? '').trim() ? String(row[iAreaIn]).trim() : 'Unspecified',
+          ssn: iSSN >= 0 && String(row[iSSN] ?? '').trim() ? String(row[iSSN]).trim() : 'Unspecified',
+          province: iProv >= 0 && String(row[iProv] ?? '').trim() ? String(row[iProv]).trim() : 'Unspecified',
+          areaAccount: iAreaAcc >= 0 && String(row[iAreaAcc] ?? '').trim() ? String(row[iAreaAcc]).trim() : 'Unspecified',
+          actualSales,
+          targetSales,
+        });
+      }
+      return out;
+    }
+
+    function fetchJsonpPayload(scriptUrl, timeoutMs = 8000) {
+      return new Promise((resolve, reject) => {
+        const cbName = `__branchSalesGasCb_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+        const script = document.createElement('script');
+        let settled = false;
+
+        const cleanup = () => {
+          try {
+            delete window[cbName];
+          } catch (_e) {}
+          if (script && script.parentNode) {
+            script.parentNode.removeChild(script);
+          }
+        };
+
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new Error('JSONP timeout'));
+          }
+        }, timeoutMs);
+
+        window[cbName] = (data) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            cleanup();
+            resolve(data);
+          }
+        };
+
+        const sep = scriptUrl.includes('?') ? '&' : '?';
+        script.src = `${scriptUrl}${sep}callback=${encodeURIComponent(cbName)}&_t=${Date.now()}`;
+        script.async = true;
+        script.onerror = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            cleanup();
+            reject(new Error('JSONP load failed'));
+          }
+        };
+        document.body.appendChild(script);
+      });
+    }
+
+    async function pullFromAppsScriptWebApp() {
+      const url = getAppsScriptUrl();
+      if (!url) return false;
+
+      let payload = null;
+      try {
+        const sep = url.includes('?') ? '&' : '?';
+        const resp = await fetch(`${url}${sep}_t=${Date.now()}`, {
+          method: 'GET',
+          cache: 'no-store',
+        });
+        if (resp.ok) {
+          const contentType = resp.headers.get('content-type') || '';
+          payload = contentType.includes('application/json') ? await resp.json() : await resp.text();
+        }
+      } catch (_fetchErr) {
+        // Fallback to JSONP when direct fetch is blocked by CORS or workspace auth redirect
+      }
+
+      if (!payload) {
+        try {
+          payload = await fetchJsonpPayload(url);
+        } catch (_jsonpErr) {
+          return false;
+        }
+      }
+
+      const parsedRows = extractRowsFromAppsScriptPayload(payload);
+      if (parsedRows.length > 0 && typeof window.applyCloudDbRows === 'function') {
+        window.applyCloudDbRows(parsedRows, 'Drive / Apps Script DB');
+        return true;
+      }
+      return false;
     }
 
     async function pullFromSharedHttpStore() {
+      const gasLoaded = await pullFromAppsScriptWebApp();
+      if (gasLoaded) return true;
+
       try {
         const key = encodeURIComponent(getSyncBucketKey());
         const resp = await fetch(`${DEFAULT_SYNC_ENDPOINT}${key}`, {
@@ -220,6 +498,7 @@
     };
 
     window.pullLatestDbFromCloud = pullFromSharedHttpStore;
+    window.pullLatestDbFromAppsScript = pullFromAppsScriptWebApp;
 
     window.addEventListener('DOMContentLoaded', () => {
       initCloudSync();
@@ -400,76 +679,9 @@
             <button id="resetSampleBtn" type="button" class="mt-2 w-full text-[11px] text-slate-400 hover:text-orange-300 underline transition">
               รีเซ็ตกลับเป็นชุดข้อมูลเริ่มต้น
             </button>
-            <button id="downloadIndexHtmlBtn" type="button" class="mt-2 w-full py-1.5 px-2.5 rounded-lg text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition">
-              ดาวน์โหลดไฟล์ index.html พร้อมข้อมูลล่าสุด
-            </button>
-            <button id="copyEmbeddedHtmlBtn" type="button" class="mt-2 w-full py-1.5 px-2.5 rounded-lg text-[11px] font-bold bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 transition">
-              คัดลอกโค้ดฝังข้อมูลล่าสุด (ไปวางใน GitHub)
-            </button>
           </div>
           <div id="viewerNoticeBox" class="hidden p-2.5 rounded-lg bg-[#0b1322] border border-sky-500/20 text-[11px] text-sky-200 leading-relaxed">
             กำลังแสดง Dashboard ข้อมูลล่าสุดที่อัปโหลดไว้ — สามารถดูตัวเลข กราฟ และใช้ตัวกรองได้ทั้งบนมือถือและคอมพิวเตอร์
-          </div>
-          <div class="mt-2.5 pt-2.5 border-t border-[#1c2b44] space-y-1.5">
-            <label for="syncChannelKeyInput" class="block text-[10px] font-semibold text-emerald-300">รหัสห้องซิงก์ข้อมูลข้ามเครื่อง (มือถือ &amp; คอม)</label>
-            <div class="flex items-center gap-1.5">
-              <input id="syncChannelKeyInput" type="text" value="thanita_branch_sales_v3_latest" class="w-full px-2 py-1 rounded-md bg-[#090f1c] border border-[#223352] text-[10px] font-mono text-slate-200 focus:outline-none focus:border-emerald-400" />
-              <button id="refreshCloudDataBtn" type="button" class="shrink-0 px-2 py-1 rounded-md text-[10px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition">
-                ดึงล่าสุด
-              </button>
-            </div>
-          </div>
-          <div id="sandboxLinkWarning" class="hidden mt-2 p-2 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[10px] text-amber-200 leading-relaxed">
-            กำลังรันบนหน้า Preview (<code>blob:</code>) — ตั้งค่าพร้อมสำหรับ <strong>GitHub Pages</strong> แล้ว กรอกชื่อ GitHub ด้านล่างเพื่อสร้างลิงก์แชร์จริงให้คนอื่นเปิดได้โดยไม่ขึ้น 404
-          </div>
-        </div>
-
-        <!-- Shareable Links Generator (GitHub Pages Viewer Link & Update/Admin Link) -->
-        <div id="shareLinksPanel" class="mt-4 p-3.5 rounded-xl bg-[#10192b] border border-[#1d2d48] space-y-2.5">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-bold text-slate-200">ลิงก์ GitHub Pages (มือถือ &amp; คอม)</span>
-            <button id="toggleModeInPlaceBtn" type="button" class="text-[10px] px-2 py-0.5 rounded bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/30 font-semibold transition">
-              สลับเป็น Viewer
-            </button>
-          </div>
-
-          <!-- GitHub Pages Quick Preset & Hosted Base URL -->
-          <div class="space-y-1.5">
-            <label for="customBaseUrlInput" class="block text-[10px] font-semibold text-slate-400">URL หน้าเว็บ GitHub Pages</label>
-            <input id="customBaseUrlInput" type="text" placeholder="https://<username>.github.io/<repo>/ หรือ .../branch_sales_dashboard_v3.html" class="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1c] border border-[#223352] text-[11px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-orange-500" />
-            <div class="grid grid-cols-2 gap-1.5">
-              <input id="ghUsernameInput" type="text" placeholder="GitHub User" class="w-full px-2 py-1 rounded-md bg-[#090f1c] border border-[#223352] text-[10px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-orange-500" />
-              <input id="ghRepoInput" type="text" placeholder="Repo Name" class="w-full px-2 py-1 rounded-md bg-[#090f1c] border border-[#223352] text-[10px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-orange-500" />
-            </div>
-            <label class="flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer select-none">
-              <input id="ghUseIndexRootCheckbox" type="checkbox" checked class="rounded border-[#223352] bg-[#090f1c] text-orange-500 focus:ring-0" />
-              <span>ใช้ลิงก์โฟลเดอร์หลัก (<span class="font-mono text-slate-300">/repo/</span>) — ต้องมีไฟล์ชื่อ <span class="font-mono text-emerald-300">index.html</span> ใน Repo</span>
-            </label>
-            <button id="applyGitHubPagesUrlBtn" type="button" class="w-full py-1.5 px-2.5 rounded-lg text-[10px] font-bold bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/35 transition">
-              สร้างลิงก์ GitHub Pages อัตโนมัติ
-            </button>
-          </div>
-
-          <!-- Link 1: Viewer Share Link -->
-          <div>
-            <div class="text-[10px] font-semibold text-emerald-300 mb-1">ลิงก์สำหรับผู้ชม (Viewer — เห็นข้อมูลล่าสุดที่อัปโหลด)</div>
-            <div class="flex items-center gap-1.5">
-              <input id="viewerShareUrlInput" type="text" readonly class="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1c] border border-[#223352] text-[11px] font-mono text-slate-300 focus:outline-none" />
-              <button id="copyViewerLinkBtn" type="button" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition">
-                คัดลอก
-              </button>
-            </div>
-          </div>
-
-          <!-- Link 2: Admin / Update Link -->
-          <div>
-            <div class="text-[10px] font-semibold text-sky-300 mb-1">ลิงก์สำหรับคุณ (อัปโหลดข้อมูลใหม่)</div>
-            <div class="flex items-center gap-1.5">
-              <input id="adminShareUrlInput" type="text" readonly class="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1c] border border-[#223352] text-[11px] font-mono text-slate-300 focus:outline-none" />
-              <button id="copyAdminLinkBtn" type="button" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 transition">
-                คัดลอก
-              </button>
-            </div>
           </div>
         </div>
       </div>
@@ -2842,6 +3054,16 @@
         if (typeof window.pullLatestDbFromCloud === 'function') {
           const ok = await window.pullLatestDbFromCloud();
           showToast(ok ? 'ดึงข้อมูลล่าสุดข้ามเครื่องสำเร็จแล้ว' : 'ยังไม่พบข้อมูลที่ซิงก์ไว้หรือเชื่อมต่อไม่ได้', !ok);
+        }
+      });
+
+      document.getElementById('pullAppsScriptBtn')?.addEventListener('click', async () => {
+        if (typeof window.pullLatestDbFromAppsScript === 'function') {
+          const ok = await window.pullLatestDbFromAppsScript();
+          showToast(
+            ok ? 'ดึงข้อมูลจาก Google Apps Script (Drive) สำเร็จแล้ว' : 'ดึงข้อมูลจาก Apps Script ไม่ได้ (ตรวจสอบสิทธิ์การเข้าถึงลิงก์ /exec หรือการล็อกอิน Google Workspace)',
+            !ok
+          );
         }
       });
 
