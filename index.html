@@ -1,1 +1,2626 @@
-https://thanitaursuknukul-web.github.io/index.html/
+<!DOCTYPE html>
+<html lang="th" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Branch Sales Dashboard v3 — Result vs Target (`db`)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <!-- SheetJS for direct .xlsx / .xls reading from sheet `db` -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    const appId = typeof __app_id !== 'undefined' && __app_id ? __app_id : 'branch-sales-dashboard-v3';
+    const rawConfig = typeof __firebase_config !== 'undefined' && __firebase_config ? __firebase_config : '';
+    const initialToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : '';
+
+    let cloudDb = null;
+    let cloudAuth = null;
+    let cloudUser = null;
+    let cloudDocRef = null;
+    let unsubscribeCloud = null;
+
+    function getSharedDbDocRef() {
+      if (!cloudDb || !cloudUser) return null;
+      return doc(cloudDb, 'artifacts', appId, 'public', 'data', 'branch_sales_db', 'latest_snapshot');
+    }
+
+    async function initCloudSync() {
+      try {
+        if (!rawConfig) return;
+        const firebaseConfig = typeof rawConfig === 'string' ? JSON.parse(rawConfig) : rawConfig;
+        if (!firebaseConfig || !firebaseConfig.apiKey) return;
+
+        const app = initializeApp(firebaseConfig);
+        cloudAuth = getAuth(app);
+        cloudDb = getFirestore(app);
+
+        if (initialToken) {
+          await signInWithCustomToken(cloudAuth, initialToken);
+        } else {
+          await signInAnonymously(cloudAuth);
+        }
+
+        cloudUser = cloudAuth.currentUser;
+        if (!cloudUser) return;
+
+        cloudDocRef = getSharedDbDocRef();
+        if (!cloudDocRef) return;
+
+        const initialSnap = await getDoc(cloudDocRef);
+        if (initialSnap.exists()) {
+          const data = initialSnap.data();
+          const parsedRows = decodeCloudRows(data);
+          if (parsedRows.length > 0 && typeof window.applyCloudDbRows === 'function') {
+            window.applyCloudDbRows(parsedRows, data?.sourceLabel || 'Cloud DB');
+          }
+        }
+
+        if (typeof unsubscribeCloud === 'function') {
+          unsubscribeCloud();
+        }
+        unsubscribeCloud = onSnapshot(
+          cloudDocRef,
+          (snap) => {
+            if (!snap.exists()) return;
+            const data = snap.data();
+            const parsedRows = decodeCloudRows(data);
+            if (parsedRows.length > 0 && typeof window.applyCloudDbRows === 'function') {
+              window.applyCloudDbRows(parsedRows, data?.sourceLabel || 'Cloud DB');
+            }
+          },
+          (err) => {
+            if (typeof showToast === 'function') {
+              showToast(`ซิงก์ข้อมูลคลาวด์ขัดข้อง: ${err.message}`, true);
+            }
+          }
+        );
+      } catch (err) {
+        if (typeof showToast === 'function') {
+          showToast(`เชื่อมต่อระบบบันทึกข้อมูลไม่ได้: ${err.message}`, true);
+        }
+      }
+    }
+
+    function encodeCloudRows(rows) {
+      return (Array.isArray(rows) ? rows : []).map((r) => [
+        r.fy || '',
+        Number(r.monthIdx) || 1,
+        r.subtrade || 'Unspecified',
+        r.areaSalesIn || 'Unspecified',
+        r.ssn || 'Unspecified',
+        r.province || 'Unspecified',
+        r.areaAccount || 'Unspecified',
+        Number(r.actualSales) || 0,
+        Number(r.targetSales) || 0,
+      ]);
+    }
+
+    function decodeCloudRows(data) {
+      if (!data) return [];
+      let rawMatrix = [];
+      if (Array.isArray(data.compactRows)) {
+        rawMatrix = data.compactRows;
+      } else if (typeof data.rowsJson === 'string' && data.rowsJson.trim()) {
+        try {
+          rawMatrix = JSON.parse(data.rowsJson);
+        } catch (_e) {
+          rawMatrix = [];
+        }
+      }
+      if (!Array.isArray(rawMatrix) || rawMatrix.length === 0) return [];
+
+      return rawMatrix
+        .map((item) => {
+          if (!Array.isArray(item)) return null;
+          const monthIdx = Number(item[1]) || 1;
+          const meta = typeof getMonthMeta === 'function' ? getMonthMeta(monthIdx) : { label: 'Apr' };
+          return {
+            sheet: 'db',
+            fy: String(item[0] || 'FY2026'),
+            monthIdx,
+            monthLabel: meta.label,
+            subtrade: String(item[2] || 'Unspecified'),
+            areaSalesIn: String(item[3] || 'Unspecified'),
+            ssn: String(item[4] || 'Unspecified'),
+            province: String(item[5] || 'Unspecified'),
+            areaAccount: String(item[6] || 'Unspecified'),
+            actualSales: Number(item[7]) || 0,
+            targetSales: Number(item[8]) || 0,
+          };
+        })
+        .filter(Boolean);
+    }
+
+    window.saveDbToCloud = async function saveDbToCloud(rows, sourceLabel = 'Cloud DB') {
+      try {
+        if (!cloudDb || !cloudUser) return false;
+        const ref = getSharedDbDocRef();
+        if (!ref) return false;
+        const compact = encodeCloudRows(rows);
+        await setDoc(ref, {
+          compactRows: compact,
+          sourceLabel,
+          rowCount: compact.length,
+          updatedAt: new Date().toISOString(),
+          updatedBy: cloudUser.uid,
+        });
+        return true;
+      } catch (err) {
+        if (typeof showToast === 'function') {
+          showToast(`บันทึกข้อมูลขึ้นคลาวด์ไม่สำเร็จ: ${err.message}`, true);
+        }
+        return false;
+      }
+    };
+
+    window.addEventListener('DOMContentLoaded', () => {
+      initCloudSync();
+    });
+  </script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'Noto Sans Thai', 'sans-serif'],
+          },
+          colors: {
+            canvas: '#090d16',
+            panel: '#101827',
+            panelAlt: '#152033',
+            line: '#1e2b42',
+            accentOrange: '#ff6b1a',
+            accentBlue: '#2589ff',
+            accentCyan: '#00c2e0',
+            accentEmerald: '#10b981',
+            accentAmber: '#f59e0b',
+            accentRose: '#f43f5e',
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    body {
+      background-color: #090d16;
+      color: #f1f5f9;
+      font-family: 'Inter', 'Noto Sans Thai', sans-serif;
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0b111e;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #23324d;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #33486e;
+    }
+
+    .card-surface {
+      background: linear-gradient(180deg, rgba(18, 28, 46, 0.92) 0%, rgba(13, 20, 34, 0.96) 100%);
+      border: 1px solid #1e2d47;
+      border-radius: 14px;
+      box-shadow: 0 10px 25px -10px rgba(0, 0, 0, 0.65);
+    }
+
+    .slicer-select {
+      background-color: #0c1424;
+      border: 1px solid #233452;
+      color: #e2e8f0;
+      border-radius: 10px;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .slicer-select:focus {
+      outline: none;
+      border-color: #ff6b1a;
+      box-shadow: 0 0 0 2px rgba(255, 107, 26, 0.22);
+    }
+
+    .mode-pill-active {
+      background: linear-gradient(135deg, #ff6b1a 0%, #ea580c 100%);
+      color: #ffffff;
+      box-shadow: 0 4px 14px rgba(255, 107, 26, 0.35);
+    }
+
+    .mode-pill-inactive {
+      background-color: #0c1424;
+      color: #94a3b8;
+      border: 1px solid #20304b;
+    }
+    .mode-pill-inactive:hover {
+      color: #f8fafc;
+      border-color: #334b73;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-orange-500/30 selection:text-orange-200">
+  <!-- App Shell -->
+  <div class="min-h-screen flex flex-col lg:flex-row">
+    <!-- Left Navigation Sidebar -->
+    <aside id="sidebar" class="w-full lg:w-64 xl:w-72 shrink-0 bg-[#0b111e] border-b lg:border-b-0 lg:border-r border-[#1c2940] flex flex-col justify-between p-4 lg:p-5">
+      <div>
+        <!-- Brand Header -->
+        <div class="flex items-center justify-between gap-3 pb-5 border-b border-[#19253b]">
+          <div class="flex items-center gap-3">
+            <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 flex items-center justify-center shadow-lg shadow-orange-500/20">
+              <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 3v18h18M7 14l4-4 3 3 5-6" />
+              </svg>
+            </div>
+            <div>
+              <div class="text-sm font-extrabold tracking-wide text-white uppercase">Branch Pulse v3</div>
+              <div class="text-[11px] font-medium text-slate-400">Result vs Target (`db`)</div>
+            </div>
+          </div>
+          <button id="mobileNavToggle" type="button" class="lg:hidden p-2 rounded-lg bg-[#121c30] text-slate-300 border border-[#223352]" aria-label="Toggle Menu">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Navigation Views -->
+        <nav id="navMenu" class="mt-5 space-y-1.5" aria-label="Dashboard Sections">
+          <button type="button" data-section="overview" class="nav-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-orange-500 text-white shadow-md shadow-orange-500/20 transition">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
+            </svg>
+            <span>Overview Dashboard</span>
+          </button>
+
+          <button type="button" data-section="dimensions" class="nav-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#131f36] transition">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+            <span>Area & SSN Breakdown</span>
+          </button>
+
+          <button type="button" data-section="subtrade" class="nav-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#131f36] transition">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+            </svg>
+            <span>Subtrade & Account Mix</span>
+          </button>
+
+          <button type="button" data-section="table" class="nav-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#131f36] transition">
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+            </svg>
+            <span>Branch Performance Table</span>
+          </button>
+        </nav>
+
+        <!-- Data Source Status & File Upload -->
+        <div id="dataSourcePanel" class="mt-6 p-3.5 rounded-xl bg-[#10192b] border border-[#1d2d48]">
+          <div class="flex items-center justify-between text-xs font-semibold text-slate-200 mb-1.5">
+            <span>Source Sheet: <span class="text-orange-400 font-mono">db</span></span>
+            <span id="dataSourceBadge" class="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Sample DB</span>
+          </div>
+          <p class="text-[11px] text-slate-400 leading-relaxed mb-3">
+            ผูกคอลัมน์ <span class="text-emerald-300 font-mono">Result</span> เป็นยอดขายจริง และ <span class="text-sky-300 font-mono">Target</span> เป็นเป้าการขาย อ่านเฉพาะชีท <span class="text-slate-200 font-mono">db</span> รองรับ <span class="font-mono">.xlsx / .xls / .csv</span>
+          </p>
+          <div id="adminUploadControls">
+            <label for="csvFileInput" class="w-full cursor-pointer inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-[#182640] hover:bg-[#203354] text-sky-300 border border-sky-500/25 transition">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+              </svg>
+              <span>อัปโหลดไฟล์ Excel / CSV (ชีท db)</span>
+            </label>
+            <input id="csvFileInput" type="file" accept=".xlsx,.xls,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" class="sr-only" />
+
+            <!-- Upload Status & Percentage Progress Bar -->
+            <div id="uploadStatusCard" class="hidden mt-3 p-2.5 rounded-xl bg-[#090f1c] border border-[#223454] space-y-1.5">
+              <div class="flex items-center justify-between gap-2 text-[11px]">
+                <span id="uploadStatusText" class="font-semibold text-slate-200 truncate">พร้อมอัปโหลดไฟล์</span>
+                <span id="uploadProgressPct" class="font-mono font-bold text-orange-400 shrink-0">0%</span>
+              </div>
+              <div class="w-full h-2 rounded-full bg-[#121d33] overflow-hidden border border-[#1f304f]">
+                <div id="uploadProgressBar" class="h-full rounded-full bg-gradient-to-r from-orange-500 via-amber-400 to-emerald-400 transition-all duration-200" style="width: 0%"></div>
+              </div>
+              <div id="uploadStatusDetail" class="text-[10px] text-slate-400 leading-snug break-words"></div>
+            </div>
+
+            <button id="resetSampleBtn" type="button" class="mt-2 w-full text-[11px] text-slate-400 hover:text-orange-300 underline transition">
+              รีเซ็ตกลับเป็นชุดข้อมูลเริ่มต้น
+            </button>
+            <button id="copyEmbeddedHtmlBtn" type="button" class="mt-2 w-full py-1.5 px-2.5 rounded-lg text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition">
+              คัดลอกโค้ดฝังข้อมูลล่าสุด (ไปวางใน GitHub)
+            </button>
+          </div>
+          <div id="viewerNoticeBox" class="hidden p-2.5 rounded-lg bg-[#0b1322] border border-sky-500/20 text-[11px] text-sky-200 leading-relaxed">
+            กำลังแสดง Dashboard ข้อมูลล่าสุดที่อัปโหลดไว้ — สามารถดูตัวเลข กราฟ และใช้ตัวกรองได้ทั้งบนมือถือและคอมพิวเตอร์
+          </div>
+          <div id="sandboxLinkWarning" class="hidden mt-2 p-2 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[10px] text-amber-200 leading-relaxed">
+            กำลังรันบนหน้า Preview (<code>blob:</code>) — ตั้งค่าพร้อมสำหรับ <strong>GitHub Pages</strong> แล้ว กรอกชื่อ GitHub ด้านล่างเพื่อสร้างลิงก์แชร์จริงให้คนอื่นเปิดได้โดยไม่ขึ้น 404
+          </div>
+        </div>
+
+        <!-- Shareable Links Generator (GitHub Pages Viewer Link & Update/Admin Link) -->
+        <div id="shareLinksPanel" class="mt-4 p-3.5 rounded-xl bg-[#10192b] border border-[#1d2d48] space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-bold text-slate-200">ลิงก์ GitHub Pages (มือถือ &amp; คอม)</span>
+            <button id="toggleModeInPlaceBtn" type="button" class="text-[10px] px-2 py-0.5 rounded bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/30 font-semibold transition">
+              สลับเป็น Viewer
+            </button>
+          </div>
+
+          <!-- GitHub Pages Quick Preset & Hosted Base URL -->
+          <div class="space-y-1.5">
+            <label for="customBaseUrlInput" class="block text-[10px] font-semibold text-slate-400">URL หน้าเว็บ GitHub Pages</label>
+            <input id="customBaseUrlInput" type="text" placeholder="https://<username>.github.io/<repo>/ หรือ .../branch_sales_dashboard_v3.html" class="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1c] border border-[#223352] text-[11px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-orange-500" />
+            <div class="grid grid-cols-2 gap-1.5">
+              <input id="ghUsernameInput" type="text" placeholder="GitHub User" class="w-full px-2 py-1 rounded-md bg-[#090f1c] border border-[#223352] text-[10px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-orange-500" />
+              <input id="ghRepoInput" type="text" placeholder="Repo Name" class="w-full px-2 py-1 rounded-md bg-[#090f1c] border border-[#223352] text-[10px] font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-orange-500" />
+            </div>
+            <label class="flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer select-none">
+              <input id="ghUseIndexRootCheckbox" type="checkbox" checked class="rounded border-[#223352] bg-[#090f1c] text-orange-500 focus:ring-0" />
+              <span>ใช้ลิงก์โฟลเดอร์หลัก (<span class="font-mono text-slate-300">/repo/</span>) — ต้องมีไฟล์ชื่อ <span class="font-mono text-emerald-300">index.html</span> ใน Repo</span>
+            </label>
+            <button id="applyGitHubPagesUrlBtn" type="button" class="w-full py-1.5 px-2.5 rounded-lg text-[10px] font-bold bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/35 transition">
+              สร้างลิงก์ GitHub Pages อัตโนมัติ
+            </button>
+          </div>
+
+          <!-- Link 1: Viewer Share Link -->
+          <div>
+            <div class="text-[10px] font-semibold text-emerald-300 mb-1">ลิงก์สำหรับผู้ชม (Viewer — เห็นข้อมูลล่าสุดที่อัปโหลด)</div>
+            <div class="flex items-center gap-1.5">
+              <input id="viewerShareUrlInput" type="text" readonly class="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1c] border border-[#223352] text-[11px] font-mono text-slate-300 focus:outline-none" />
+              <button id="copyViewerLinkBtn" type="button" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition">
+                คัดลอก
+              </button>
+            </div>
+          </div>
+
+          <!-- Link 2: Admin / Update Link -->
+          <div>
+            <div class="text-[10px] font-semibold text-sky-300 mb-1">ลิงก์สำหรับคุณ (อัปโหลดข้อมูลใหม่)</div>
+            <div class="flex items-center gap-1.5">
+              <input id="adminShareUrlInput" type="text" readonly class="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1c] border border-[#223352] text-[11px] font-mono text-slate-300 focus:outline-none" />
+              <button id="copyAdminLinkBtn" type="button" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 transition">
+                คัดลอก
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Target Progress Card -->
+      <div class="mt-6 p-4 rounded-xl bg-[#10192b] border border-[#1e2d47]">
+        <div class="text-[11px] font-bold tracking-wider uppercase text-slate-400">
+          <span id="sidebarTargetTitle">FY TARGET PROGRESS</span>
+        </div>
+        <div id="sidebarTargetValue" class="mt-1 text-2xl font-extrabold text-white tracking-tight">฿0</div>
+
+        <div class="mt-3">
+          <div class="flex items-center justify-between text-xs mb-1.5">
+            <span class="text-slate-400">Result vs Target</span>
+            <span id="sidebarAchPct" class="font-bold text-orange-400">0.0%</span>
+          </div>
+          <div class="w-full h-2.5 rounded-full bg-[#090e1a] overflow-hidden border border-[#1d2c46]">
+            <div id="sidebarProgressBar" class="h-full rounded-full bg-gradient-to-r from-orange-500 to-amber-400 transition-all duration-500" style="width: 0%"></div>
+          </div>
+          <div class="flex items-center justify-between text-[11px] text-slate-400 mt-1.5">
+            <span>Result: <strong id="sidebarActualText" class="text-slate-200">฿0</strong></span>
+            <span>Gap: <strong id="sidebarGapText" class="text-slate-300">฿0</strong></span>
+          </div>
+        </div>
+
+        <div class="mt-3 pt-3 border-t border-[#1c2b44] flex items-center justify-between text-xs">
+          <span class="text-slate-400">Target Status:</span>
+          <span id="sidebarStatusBadge" class="px-2 py-0.5 rounded-md font-semibold text-[11px] bg-emerald-500/15 text-emerald-300">On Track</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Dashboard Content -->
+    <main class="flex-1 min-w-0 p-4 sm:p-6 lg:p-7 space-y-5">
+      <!-- Top Header & View Controls -->
+      <header class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 pb-4 border-b border-[#1a273f]">
+        <div>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <h1 class="text-xl sm:text-2xl font-extrabold tracking-tight text-white">
+              BRANCH SALES PERFORMANCE DASHBOARD v3
+            </h1>
+            <span id="activePeriodBadge" class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-orange-500/15 text-orange-300 border border-orange-500/30">
+              FY2026 • YTD
+            </span>
+          </div>
+          <p class="text-xs sm:text-sm text-slate-400 mt-1">
+            รายงานยอดขายรายสาขาจากชีท <span class="font-mono text-slate-200">db</span> • ผูก <span class="font-mono text-emerald-300">Result</span> (ยอดขายจริง) เทียบ <span class="font-mono text-sky-300">Target</span> (เป้าการขาย), YoY และ MoM
+          </p>
+        </div>
+
+        <!-- Right Controls: Mode Switcher (YTD / Monthly), Month Selector & Reset -->
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="inline-flex rounded-xl p-1 bg-[#0c1424] border border-[#223352]" role="group" aria-label="View Mode">
+            <button id="btnModeYTD" type="button" class="px-3.5 py-1.5 rounded-lg text-xs font-bold mode-pill-active transition">
+              YTD View
+            </button>
+            <button id="btnModeMonthly" type="button" class="px-3.5 py-1.5 rounded-lg text-xs font-bold mode-pill-inactive transition">
+              Monthly View
+            </button>
+          </div>
+
+          <div class="flex items-center gap-2 bg-[#0c1424] border border-[#223352] rounded-xl px-3 py-1.5">
+            <label for="slicerMonth" id="monthSlicerLabel" class="text-xs font-medium text-slate-400">Cutoff Month:</label>
+            <select id="slicerMonth" class="bg-transparent text-xs font-bold text-white focus:outline-none cursor-pointer"></select>
+          </div>
+
+          <button id="resetFiltersBtn" type="button" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#131f36] hover:bg-[#1c2d4d] text-slate-200 border border-[#25385a] transition flex items-center gap-1.5">
+            <svg class="w-3.5 h-3.5 text-orange-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+            <span>Clear Slicers</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Slicers Bar: FY + All 5 Requested Dimensions -->
+      <section aria-label="Dashboard Slicers" class="card-surface p-4">
+        <div class="flex items-center justify-between mb-3">
+          <div class="flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-orange-500"></span>
+            <h2 class="text-xs font-bold uppercase tracking-wider text-slate-300">
+              Slicers & Dimensions (`db` Sheet)
+            </h2>
+          </div>
+          <span id="filteredRowCount" class="text-[11px] font-medium text-slate-400">Showing 0 records</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+          <div>
+            <label for="slicerFY" class="block text-[11px] font-semibold text-orange-300 mb-1">Fiscal Year (FY)</label>
+            <select id="slicerFY" class="slicer-select w-full px-3 py-2 text-xs font-semibold"></select>
+          </div>
+
+          <div>
+            <label for="slicerSubtrade" class="block text-[11px] font-semibold text-slate-300 mb-1">Subtrade</label>
+            <select id="slicerSubtrade" class="slicer-select w-full px-3 py-2 text-xs font-medium"></select>
+          </div>
+
+          <div>
+            <label for="slicerAreaSalesIn" class="block text-[11px] font-semibold text-slate-300 mb-1">Area by sales-in</label>
+            <select id="slicerAreaSalesIn" class="slicer-select w-full px-3 py-2 text-xs font-medium"></select>
+          </div>
+
+          <div>
+            <label for="slicerSSN" class="block text-[11px] font-semibold text-slate-300 mb-1">SSN</label>
+            <select id="slicerSSN" class="slicer-select w-full px-3 py-2 text-xs font-medium"></select>
+          </div>
+
+          <div>
+            <label for="slicerProvince" class="block text-[11px] font-semibold text-slate-300 mb-1">Province</label>
+            <select id="slicerProvince" class="slicer-select w-full px-3 py-2 text-xs font-medium"></select>
+          </div>
+
+          <div>
+            <label for="slicerAreaAccount" class="block text-[11px] font-semibold text-slate-300 mb-1">Area by account</label>
+            <select id="slicerAreaAccount" class="slicer-select w-full px-3 py-2 text-xs font-medium"></select>
+          </div>
+        </div>
+      </section>
+
+      <!-- Top KPI Row (6 Cards) -->
+      <section aria-label="Key Performance Indicators" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-6 gap-3.5">
+        <!-- KPI 1: Result (Actual Sales) -->
+        <div class="card-surface p-4 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Result (Actual)</span>
+            <span id="kpiPeriodTag" class="text-[10px] font-bold px-2 py-0.5 rounded bg-orange-500/15 text-orange-300">YTD</span>
+          </div>
+          <div class="my-2 flex items-center gap-3">
+            <svg class="w-11 h-11 shrink-0 -rotate-90" viewBox="0 0 36 36">
+              <circle cx="18" cy="18" r="15" fill="none" stroke="#1e2d47" stroke-width="3.5"></circle>
+              <circle id="kpiSalesRing" cx="18" cy="18" r="15" fill="none" stroke="#ff6b1a" stroke-width="3.5" stroke-dasharray="94.25" stroke-dashoffset="94.25" stroke-linecap="round"></circle>
+            </svg>
+            <div class="min-w-0">
+              <div id="kpiActualSales" class="text-lg sm:text-xl font-extrabold text-white truncate">฿0</div>
+              <div id="kpiTargetSub" class="text-[11px] text-slate-400 truncate">Target: ฿0</div>
+            </div>
+          </div>
+          <div class="text-[11px] text-slate-400 flex items-center justify-between pt-1 border-t border-[#1b2942]">
+            <span>vs Target</span>
+            <span id="kpiAchBadge" class="font-bold text-orange-400">0.0%</span>
+          </div>
+        </div>
+
+        <!-- KPI 2: vs Target Variance -->
+        <div class="card-surface p-4 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">vs Target</span>
+            <span class="text-[10px] font-semibold text-sky-400">Achievement</span>
+          </div>
+          <div class="my-2">
+            <div id="kpiTargetDiff" class="text-lg sm:text-xl font-extrabold text-white">฿0</div>
+            <div id="kpiTargetRateText" class="text-xs font-semibold mt-0.5 text-emerald-400">0.0% vs Target</div>
+          </div>
+          <div class="text-[11px] text-slate-400 pt-1 border-t border-[#1b2942] flex items-center justify-between">
+            <span>Target Status</span>
+            <span id="kpiQuotaStatus" class="font-semibold text-slate-200">—</span>
+          </div>
+        </div>
+
+        <!-- KPI 3: vs Last Year (YoY) -->
+        <div class="card-surface p-4 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">vs Last Year (YoY)</span>
+            <span class="text-[10px] font-semibold text-cyan-400">Prior FY</span>
+          </div>
+          <div class="my-2">
+            <div id="kpiYoYPct" class="text-lg sm:text-xl font-extrabold text-emerald-400">+0.0%</div>
+            <div id="kpiYoYDiff" class="text-xs text-slate-300 mt-0.5">฿0 vs LY</div>
+          </div>
+          <div class="text-[11px] text-slate-400 pt-1 border-t border-[#1b2942] flex items-center justify-between">
+            <span>Last Year Result</span>
+            <span id="kpiLYValue" class="font-semibold text-slate-200">฿0</span>
+          </div>
+        </div>
+
+        <!-- KPI 4: vs Last Month (MoM) -->
+        <div class="card-surface p-4 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">vs Last Month (MoM)</span>
+            <span class="text-[10px] font-semibold text-amber-400">Prior Mo.</span>
+          </div>
+          <div class="my-2">
+            <div id="kpiMoMPct" class="text-lg sm:text-xl font-extrabold text-emerald-400">+0.0%</div>
+            <div id="kpiMoMDiff" class="text-xs text-slate-300 mt-0.5">฿0 vs LM</div>
+          </div>
+          <div class="text-[11px] text-slate-400 pt-1 border-t border-[#1b2942] flex items-center justify-between">
+            <span>Prev. Month Result</span>
+            <span id="kpiLMValue" class="font-semibold text-slate-200">฿0</span>
+          </div>
+        </div>
+
+        <!-- KPI 5: Active SSN -->
+        <div class="card-surface p-4 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Active SSN</span>
+            <span class="text-[10px] font-semibold text-emerald-400">Branches</span>
+          </div>
+          <div class="my-2">
+            <div id="kpiSSNCount" class="text-lg sm:text-xl font-extrabold text-white">0</div>
+            <div id="kpiTopSSN" class="text-xs text-slate-400 truncate mt-0.5">Top: —</div>
+          </div>
+          <div class="text-[11px] text-slate-400 pt-1 border-t border-[#1b2942] flex items-center justify-between">
+            <span>Avg / SSN</span>
+            <span id="kpiAvgPerSSN" class="font-semibold text-slate-200">฿0</span>
+          </div>
+        </div>
+
+        <!-- KPI 6: Provinces Covered -->
+        <div class="card-surface p-4 flex flex-col justify-between">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Provinces</span>
+            <span class="text-[10px] font-semibold text-indigo-400">Coverage</span>
+          </div>
+          <div class="my-2">
+            <div id="kpiProvinceCount" class="text-lg sm:text-xl font-extrabold text-white">0</div>
+            <div id="kpiTopProvince" class="text-xs text-slate-400 truncate mt-0.5">Lead: —</div>
+          </div>
+          <div class="text-[11px] text-slate-400 pt-1 border-t border-[#1b2942] flex items-center justify-between">
+            <span>Avg / Province</span>
+            <span id="kpiAvgPerProv" class="font-semibold text-slate-200">฿0</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Middle Row: 3 Analytical Visual Cards -->
+      <section class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- Left (5 cols): Result by Area by sales-in vs Target -->
+        <div class="lg:col-span-5 card-surface p-5 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <h3 class="text-sm font-bold uppercase tracking-wide text-white">
+                Result by Area by sales-in
+              </h3>
+              <span class="text-[11px] font-semibold text-orange-400">Result vs Target</span>
+            </div>
+            <p class="text-xs text-slate-400 mb-4">เปรียบเทียบ Result เทียบ Target และ % Achievement รายพื้นที่ขายเข้า</p>
+            <div id="areaSalesInBars" class="space-y-3.5"></div>
+          </div>
+          <div class="mt-4 pt-3 border-t border-[#1b2942] flex items-center justify-between text-[11px] text-slate-400">
+            <span>Bar width scaled to max Result</span>
+            <span class="text-slate-300 font-medium">Click bar to filter Area by sales-in</span>
+          </div>
+        </div>
+
+        <!-- Center (4 cols): Donut Breakdown by Subtrade -->
+        <div class="lg:col-span-4 card-surface p-5 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <h3 class="text-sm font-bold uppercase tracking-wide text-white">
+                Share by Subtrade
+              </h3>
+              <span id="subtradeTotalLabel" class="text-[11px] font-semibold text-cyan-400">฿0</span>
+            </div>
+            <p class="text-xs text-slate-400 mb-4">สัดส่วน Result และอัตราเติบโต YoY ตามกลุ่ม Subtrade</p>
+
+            <div class="flex flex-col sm:flex-row items-center gap-4">
+              <div class="relative w-36 h-36 shrink-0 flex items-center justify-center">
+                <svg id="subtradeDonutSvg" class="w-36 h-36 -rotate-90" viewBox="0 0 120 120"></svg>
+                <div class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+                  <span id="donutCenterPct" class="text-base font-extrabold text-white">0%</span>
+                  <span id="donutCenterLabel" class="text-[10px] font-semibold text-slate-400 px-2 truncate max-w-[90px]">Top Subtrade</span>
+                </div>
+              </div>
+
+              <div id="subtradeLegend" class="flex-1 w-full space-y-2"></div>
+            </div>
+          </div>
+          <div class="mt-4 pt-3 border-t border-[#1b2942] text-[11px] text-slate-400 flex items-center justify-between">
+            <span>Includes YoY % per Subtrade</span>
+            <span class="text-slate-300 font-medium">Click item to filter</span>
+          </div>
+        </div>
+
+        <!-- Right (3 cols): Area by account Mix + Quick Insights -->
+        <div class="lg:col-span-3 card-surface p-5 flex flex-col justify-between">
+          <div>
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <h3 class="text-sm font-bold uppercase tracking-wide text-white">
+                Area by account
+              </h3>
+              <span class="text-[11px] font-semibold text-emerald-400">Account Mix</span>
+            </div>
+            <p class="text-xs text-slate-400 mb-4">สัดส่วน Result แยกตาม Area by account</p>
+            <div id="areaAccountList" class="space-y-2.5 max-h-72 overflow-y-auto pr-1"></div>
+          </div>
+
+          <div id="performanceHighlightBox" class="mt-4 p-3 rounded-xl bg-[#0c1526] border border-orange-500/30">
+            <div class="text-[11px] font-bold text-orange-300 uppercase tracking-wide">Key Highlight</div>
+            <p id="performanceHighlightText" class="text-xs text-slate-300 mt-1 leading-relaxed">กำลังประมวลผลข้อมูล...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Row: Monthly Trajectory Canvas Chart + Branch Comparison Table -->
+      <section class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <!-- Monthly Trajectory Chart (4 cols) -->
+        <div class="xl:col-span-4 card-surface p-5 flex flex-col justify-between overflow-hidden">
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <h3 class="text-sm font-bold uppercase tracking-wide text-white">
+                Monthly Result Trajectory (FY)
+              </h3>
+              <div class="flex items-center gap-3 text-[11px] font-semibold">
+                <span class="flex items-center gap-1.5 text-orange-400">
+                  <span class="w-2.5 h-2.5 rounded-full bg-orange-500"></span> Result
+                </span>
+                <span class="flex items-center gap-1.5 text-sky-400">
+                  <span class="w-2.5 h-2.5 rounded-full bg-sky-400"></span> Last Year
+                </span>
+                <span class="flex items-center gap-1.5 text-emerald-400">
+                  <span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span> Target
+                </span>
+              </div>
+            </div>
+            <p class="text-xs text-slate-400 mb-3">แนวโน้ม Result รายเดือนใน FY เทียบปีที่แล้วและ Target รายเดือน</p>
+          </div>
+
+          <div class="relative w-full h-64 overflow-hidden">
+            <canvas id="monthlyTrajectoryCanvas" class="block w-full h-full"></canvas>
+          </div>
+
+          <div class="mt-3 pt-3 border-t border-[#1b2942] flex items-center justify-between text-xs text-slate-400">
+            <span id="trajectoryPeakText">Peak YTD Month: —</span>
+            <span id="trajectoryAvgText" class="font-semibold text-slate-200">YTD Avg/Mo: ฿0</span>
+          </div>
+        </div>
+
+        <!-- Detailed Branch / SSN / Province Comparison Table (8 cols) -->
+        <div class="xl:col-span-8 card-surface p-5 flex flex-col justify-between">
+          <div>
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
+              <div>
+                <h3 class="text-sm font-bold uppercase tracking-wide text-white">
+                  Branch & Dimension Performance Matrix
+                </h3>
+                <p class="text-xs text-slate-400">เปรียบเทียบ Result, Target, % vs Target, เทียบปีที่แล้ว (YoY) และเทียบเดือนที่แล้ว (MoM)</p>
+              </div>
+
+              <div class="inline-flex rounded-lg p-1 bg-[#0c1424] border border-[#223352] self-start flex-wrap">
+                <button type="button" data-group="ssn" class="group-btn px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500 text-white transition">
+                  By SSN
+                </button>
+                <button type="button" data-group="province" class="group-btn px-2.5 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-white transition">
+                  By Province
+                </button>
+                <button type="button" data-group="areaSalesIn" class="group-btn px-2.5 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-white transition">
+                  By Area (Sales-in)
+                </button>
+                <button type="button" data-group="subtrade" class="group-btn px-2.5 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-white transition">
+                  By Subtrade
+                </button>
+              </div>
+            </div>
+
+            <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 mb-3">
+              <input id="tableSearchInput" type="text" placeholder="ค้นหา SSN, Province, Area หรือ Subtrade..." class="slicer-select px-3 py-1.5 text-xs flex-1" />
+              <select id="tableSortSelect" class="slicer-select px-3 py-1.5 text-xs font-medium sm:w-52">
+                <option value="actual_desc">Sort: Result (High → Low)</option>
+                <option value="ach_desc">Sort: % vs Target (High → Low)</option>
+                <option value="yoy_desc">Sort: YoY Growth % (High → Low)</option>
+                <option value="mom_desc">Sort: MoM Growth % (High → Low)</option>
+              </select>
+            </div>
+
+            <div class="overflow-x-auto max-h-72 rounded-xl border border-[#1d2c46]">
+              <table class="w-full text-left border-collapse">
+                <thead class="sticky top-0 bg-[#0e1729] text-[11px] font-bold uppercase tracking-wider text-slate-400 border-b border-[#1f304d]">
+                  <tr>
+                    <th class="py-2.5 px-3">Dimension</th>
+                    <th class="py-2.5 px-3 text-right">Result</th>
+                    <th class="py-2.5 px-3 text-right">Target</th>
+                    <th class="py-2.5 px-3 text-right">% Ach.</th>
+                    <th class="py-2.5 px-3 text-right">vs LY (YoY)</th>
+                    <th class="py-2.5 px-3 text-right">vs LM (MoM)</th>
+                  </tr>
+                </thead>
+                <tbody id="performanceTableBody" class="divide-y divide-[#17243b] text-xs"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="mt-3 pt-2.5 border-t border-[#1b2942] flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span id="tableSummaryNote">Showing 0 groups</span>
+            <span>YoY = vs Prior FY same period • MoM = vs Previous Month</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Footer -->
+      <footer class="pt-2 pb-4 text-[11px] text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
+        <span>Data Source: Sheet <strong class="text-slate-400 font-mono">db</strong> only • Bound: <strong class="text-emerald-400 font-mono">Result</strong> &amp; <strong class="text-sky-400 font-mono">Target</strong></span>
+        <span>Fiscal Year: Apr → Mar • YTD &amp; Monthly Comparisons</span>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Non-blocking Toast / Notification Banner -->
+  <div id="toastBanner" class="fixed bottom-4 right-4 z-50 hidden max-w-sm px-4 py-3 rounded-xl bg-[#132038] border border-orange-500/40 text-xs text-slate-100 shadow-2xl">
+    <div class="flex items-start gap-2.5">
+      <span id="toastDot" class="w-2 h-2 rounded-full bg-orange-400 mt-1 shrink-0"></span>
+      <p id="toastMessage" class="leading-relaxed"></p>
+    </div>
+  </div>
+
+  <script>
+    // Fiscal Year runs April (fyOrder 1) through March (fyOrder 12)
+    const MONTHS = [
+      { idx: 4, code: 'M01', label: 'Apr', fyOrder: 1 },
+      { idx: 5, code: 'M02', label: 'May', fyOrder: 2 },
+      { idx: 6, code: 'M03', label: 'Jun', fyOrder: 3 },
+      { idx: 7, code: 'M04', label: 'Jul', fyOrder: 4 },
+      { idx: 8, code: 'M05', label: 'Aug', fyOrder: 5 },
+      { idx: 9, code: 'M06', label: 'Sep', fyOrder: 6 },
+      { idx: 10, code: 'M07', label: 'Oct', fyOrder: 7 },
+      { idx: 11, code: 'M08', label: 'Nov', fyOrder: 8 },
+      { idx: 12, code: 'M09', label: 'Dec', fyOrder: 9 },
+      { idx: 1, code: 'M10', label: 'Jan', fyOrder: 10 },
+      { idx: 2, code: 'M11', label: 'Feb', fyOrder: 11 },
+      { idx: 3, code: 'M12', label: 'Mar', fyOrder: 12 },
+    ];
+
+    function getMonthMeta(monthIdx) {
+      return MONTHS.find((m) => m.idx === Number(monthIdx)) || MONTHS[0];
+    }
+
+    function getFyOrder(monthIdx) {
+      return getMonthMeta(monthIdx).fyOrder;
+    }
+
+    function extractFYSortKey(fyStr) {
+      const s = String(fyStr || '');
+      const fourDigit = s.match(/(?:19|20)\d{2}/);
+      if (fourDigit) return Number(fourDigit[0]);
+      const twoDigit = s.match(/(\d{2})(?!.*\d)/);
+      if (twoDigit) {
+        const n = Number(twoDigit[1]);
+        return n >= 80 ? 1900 + n : 2000 + n;
+      }
+      return 0;
+    }
+
+    function sortFYLabels(fyList) {
+      return Array.from(new Set((fyList || []).filter(Boolean))).sort((a, b) => {
+        const diff = extractFYSortKey(a) - extractFYSortKey(b);
+        return diff !== 0 ? diff : String(a).localeCompare(String(b));
+      });
+    }
+
+    const BRANCH_SEEDS = [
+      { ssn: 'SSN-BKK-01', province: 'Bangkok', areaSalesIn: 'Central-1', areaAccount: 'Modern Trade', subtrade: 'Hypermarket', base: 4200000, growth: 1.09, ach: 1.04 },
+      { ssn: 'SSN-BKK-02', province: 'Bangkok', areaSalesIn: 'Central-1', areaAccount: 'Key Account', subtrade: 'Specialty Retail', base: 3650000, growth: 1.12, ach: 1.06 },
+      { ssn: 'SSN-NON-01', province: 'Nonthaburi', areaSalesIn: 'Central-2', areaAccount: 'Modern Trade', subtrade: 'Supermarket', base: 2450000, growth: 1.06, ach: 0.98 },
+      { ssn: 'SSN-CHN-01', province: 'Chiang Mai', areaSalesIn: 'North', areaAccount: 'Regional Distributor', subtrade: 'Traditional Trade', base: 2980000, growth: 1.14, ach: 1.08 },
+      { ssn: 'SSN-KHR-01', province: 'Khon Kaen', areaSalesIn: 'Northeast', areaAccount: 'Regional Distributor', subtrade: 'Traditional Trade', base: 2620000, growth: 1.05, ach: 0.95 },
+      { ssn: 'SSN-NMA-01', province: 'Nakhon Ratchasima', areaSalesIn: 'Northeast', areaAccount: 'Modern Trade', subtrade: 'Hypermarket', base: 2310000, growth: 1.03, ach: 0.92 },
+      { ssn: 'SSN-CHO-01', province: 'Chonburi', areaSalesIn: 'East', areaAccount: 'Key Account', subtrade: 'Specialty Retail', base: 3120000, growth: 1.15, ach: 1.09 },
+      { ssn: 'SSN-RAY-01', province: 'Rayong', areaSalesIn: 'East', areaAccount: 'Regional Distributor', subtrade: 'Supermarket', base: 1890000, growth: 0.97, ach: 0.91 },
+      { ssn: 'SSN-SON-01', province: 'Songkhla', areaSalesIn: 'South', areaAccount: 'Regional Distributor', subtrade: 'Traditional Trade', base: 2240000, growth: 1.08, ach: 1.01 },
+      { ssn: 'SSN-PKT-01', province: 'Phuket', areaSalesIn: 'South', areaAccount: 'Key Account', subtrade: 'Specialty Retail', base: 2150000, growth: 1.18, ach: 1.11 },
+    ];
+
+    function generateSampleDbData() {
+      const rows = [];
+      const fiscalYears = ['FY2025', 'FY2026'];
+
+      fiscalYears.forEach((fy, fyIdx) => {
+        const fyMultiplier = Math.pow(1.07, fyIdx);
+        BRANCH_SEEDS.forEach((b, bIdx) => {
+          MONTHS.forEach((m) => {
+            const seasonality = 1 + 0.14 * Math.sin((m.fyOrder + bIdx) * 0.65);
+            const actualSales = Math.round(b.base * fyMultiplier * seasonality * (fy === 'FY2026' ? b.growth : 1));
+            const targetSales = Math.round(actualSales / (b.ach * (fy === 'FY2026' ? 1.01 : 0.99)));
+
+            rows.push({
+              sheet: 'db',
+              fy,
+              monthIdx: m.idx,
+              monthLabel: m.label,
+              subtrade: b.subtrade,
+              areaSalesIn: b.areaSalesIn,
+              ssn: b.ssn,
+              province: b.province,
+              areaAccount: b.areaAccount,
+              actualSales,
+              targetSales,
+            });
+          });
+        });
+      });
+
+      return rows;
+    }
+
+    const EMBEDDED_DB_RECORDS = [];
+
+    function getInitialDbData() {
+      if (Array.isArray(EMBEDDED_DB_RECORDS) && EMBEDDED_DB_RECORDS.length > 0) {
+        return EMBEDDED_DB_RECORDS.map((item) => {
+          const monthIdx = Number(item.monthIdx ?? item.month ?? 4) || 4;
+          const meta = getMonthMeta(monthIdx);
+          return {
+            sheet: 'db',
+            fy: String(item.fy || 'FY2026'),
+            monthIdx,
+            monthLabel: meta.label,
+            subtrade: String(item.subtrade || 'Unspecified'),
+            areaSalesIn: String(item.areaSalesIn || 'Unspecified'),
+            ssn: String(item.ssn || 'Unspecified'),
+            province: String(item.province || 'Unspecified'),
+            areaAccount: String(item.areaAccount || 'Unspecified'),
+            actualSales: Number(item.Result ?? item.actualSales ?? 0) || 0,
+            targetSales: Number(item.Target ?? item.targetSales ?? 0) || 0,
+          };
+        });
+      }
+      return generateSampleDbData();
+    }
+
+    function detectViewerModeFromUrl() {
+      try {
+        const params = new URLSearchParams(window.location.search || '');
+        const viewParam = String(params.get('view') || params.get('mode') || '').trim().toLowerCase();
+        if (viewParam === 'viewer' || viewParam === 'share' || viewParam === 'readonly') {
+          return true;
+        }
+        if (viewParam === 'admin' || viewParam === 'editor' || viewParam === 'update') {
+          return false;
+        }
+        const hash = String(window.location.hash || '').toLowerCase();
+        return hash.includes('view=viewer') || hash.includes('viewer');
+      } catch (_e) {
+        return false;
+      }
+    }
+
+    function getResolvedShareBaseUrl() {
+      const customInput = document.getElementById('customBaseUrlInput');
+      const customRaw = customInput ? String(customInput.value || '').trim() : '';
+      if (customRaw) {
+        try {
+          const parsedCustom = new URL(customRaw);
+          parsedCustom.hash = '';
+          parsedCustom.search = '';
+          return parsedCustom.toString();
+        } catch (_e) {
+          // Fall through to current location if custom URL is incomplete
+        }
+      }
+
+      const rawHref = String(window.location.href || '');
+      if (!rawHref || rawHref === 'about:blank' || rawHref.startsWith('blob:') || rawHref.startsWith('data:')) {
+        return '';
+      }
+
+      try {
+        const base = new URL(rawHref);
+        base.hash = '';
+        base.search = '';
+        return base.toString();
+      } catch (_e) {
+        return '';
+      }
+    }
+
+    function buildShareUrls() {
+      const resolvedBase = getResolvedShareBaseUrl();
+      if (!resolvedBase) {
+        return {
+          viewerUrl: 'กรอก URL เว็บจริงด้านบน หรือเปิดไฟล์บนเว็บโฮสติ้ง (โหมด ?view=viewer)',
+          adminUrl: 'กรอก URL เว็บจริงด้านบน หรือเปิดไฟล์บนเว็บโฮสติ้ง (โหมด ?view=admin)',
+          isSandboxBlob: true,
+        };
+      }
+
+      try {
+        const viewerUrlObj = new URL(resolvedBase);
+        viewerUrlObj.searchParams.set('view', 'viewer');
+
+        const adminUrlObj = new URL(resolvedBase);
+        adminUrlObj.searchParams.set('view', 'admin');
+
+        return {
+          viewerUrl: viewerUrlObj.toString(),
+          adminUrl: adminUrlObj.toString(),
+          isSandboxBlob: false,
+        };
+      } catch (_e) {
+        return {
+          viewerUrl: '?view=viewer',
+          adminUrl: '?view=admin',
+          isSandboxBlob: false,
+        };
+      }
+    }
+
+    function copyTextFallback(text, label) {
+      if (!text || text.startsWith('กรอก URL เว็บจริง')) {
+        showToast('กรุณากรอก URL เว็บจริงก่อน หรือเปิดหน้านี้จากลิงก์เว็บจริงเพื่อคัดลอกลิงก์แชร์', true);
+        return;
+      }
+      try {
+        const tempInput = document.createElement('textarea');
+        tempInput.value = text;
+        tempInput.setAttribute('readonly', '');
+        tempInput.style.position = 'fixed';
+        tempInput.style.opacity = '0';
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        document.execCommand('copy');
+        document.body.removeChild(tempInput);
+        showToast(`คัดลอก${label}เรียบร้อยแล้ว`);
+      } catch (_err) {
+        showToast(`ไม่สามารถคัดลอก${label}อัตโนมัติได้`, true);
+      }
+    }
+
+    const initialRows = getInitialDbData();
+    const initialFYs = sortFYLabels(initialRows.map((r) => r.fy));
+    const defaultFY = initialFYs[initialFYs.length - 1] || 'FY2026';
+    const defaultFYRows = initialRows.filter((r) => r.fy === defaultFY);
+    const defaultMonthIdx = (defaultFYRows.length > 0 ? defaultFYRows : initialRows).reduce(
+      (bestM, r) => (getFyOrder(r.monthIdx) > getFyOrder(bestM) ? r.monthIdx : bestM),
+      11
+    );
+
+    const state = {
+      dbRows: initialRows,
+      isCustomData: Array.isArray(EMBEDDED_DB_RECORDS) && EMBEDDED_DB_RECORDS.length > 0,
+      isViewerMode: detectViewerModeFromUrl(),
+      mode: 'YTD',
+      selectedFY: defaultFY,
+      selectedMonthIdx: defaultMonthIdx,
+      filters: {
+        subtrade: 'ALL',
+        areaSalesIn: 'ALL',
+        ssn: 'ALL',
+        province: 'ALL',
+        areaAccount: 'ALL',
+      },
+      tableGroup: 'ssn',
+      tableSearch: '',
+      tableSort: 'actual_desc',
+      activeSection: 'overview',
+    };
+
+    function formatTHB(value) {
+      const num = Number(value) || 0;
+      const abs = Math.abs(num);
+      const sign = num < 0 ? '-' : '';
+      if (abs >= 1e9) return `${sign}฿${(abs / 1e9).toFixed(2)}B`;
+      if (abs >= 1e6) return `${sign}฿${(abs / 1e6).toFixed(2)}M`;
+      if (abs >= 1e3) return `${sign}฿${(abs / 1e3).toFixed(1)}K`;
+      return `${sign}฿${Math.round(abs).toLocaleString('en-US')}`;
+    }
+
+    function formatSignedTHB(value) {
+      const num = Number(value) || 0;
+      if (num > 0) return `+${formatTHB(num)}`;
+      if (num < 0) return `-${formatTHB(Math.abs(num))}`;
+      return '฿0';
+    }
+
+    function formatSignedPct(pct) {
+      if (pct === null || !Number.isFinite(pct)) return 'N/A';
+      const sign = pct > 0 ? '+' : '';
+      return `${sign}${pct.toFixed(1)}%`;
+    }
+
+    function pctClass(val) {
+      if (val === null || !Number.isFinite(val)) return 'text-slate-400';
+      if (val > 0.05) return 'text-emerald-400';
+      if (val < -0.05) return 'text-rose-400';
+      return 'text-slate-300';
+    }
+
+    function showToast(message, isError = false) {
+      const toast = document.getElementById('toastBanner');
+      const dot = document.getElementById('toastDot');
+      const msg = document.getElementById('toastMessage');
+      msg.textContent = message;
+      dot.className = `w-2 h-2 rounded-full mt-1 shrink-0 ${isError ? 'bg-rose-400' : 'bg-emerald-400'}`;
+      toast.classList.remove('hidden');
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => {
+        toast.classList.add('hidden');
+      }, 4500);
+    }
+
+    /**
+     * Updates the upload progress bar card so users can see whether file loading
+     * is in progress, completed, or failed with a clear reason.
+     */
+    function setUploadProgress(pct, statusText, detailText = '', statusType = 'active') {
+      const card = document.getElementById('uploadStatusCard');
+      const bar = document.getElementById('uploadProgressBar');
+      const pctEl = document.getElementById('uploadProgressPct');
+      const textEl = document.getElementById('uploadStatusText');
+      const detailEl = document.getElementById('uploadStatusDetail');
+      if (!card || !bar || !pctEl || !textEl || !detailEl) return;
+
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      card.classList.remove('hidden');
+      bar.style.width = `${clamped}%`;
+      pctEl.textContent = `${clamped}%`;
+      textEl.textContent = statusText;
+      detailEl.textContent = detailText;
+
+      if (statusType === 'error') {
+        card.className = 'mt-3 p-2.5 rounded-xl bg-rose-950/35 border border-rose-500/50 space-y-1.5';
+        bar.className = 'h-full rounded-full bg-rose-500 transition-all duration-200';
+        pctEl.className = 'font-mono font-bold text-rose-400 shrink-0';
+        textEl.className = 'font-semibold text-rose-200 break-words';
+      } else if (statusType === 'success') {
+        card.className = 'mt-3 p-2.5 rounded-xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5';
+        bar.className = 'h-full rounded-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-200';
+        pctEl.className = 'font-mono font-bold text-emerald-400 shrink-0';
+        textEl.className = 'font-semibold text-emerald-200 break-words';
+      } else {
+        card.className = 'mt-3 p-2.5 rounded-xl bg-[#090f1c] border border-orange-500/40 space-y-1.5';
+        bar.className = 'h-full rounded-full bg-gradient-to-r from-orange-500 via-amber-400 to-emerald-400 transition-all duration-200';
+        pctEl.className = 'font-mono font-bold text-orange-400 shrink-0';
+        textEl.className = 'font-semibold text-slate-200 truncate';
+      }
+    }
+
+    const yieldToBrowser = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function populateSlicers() {
+      const fys = sortFYLabels(state.dbRows.map((r) => r.fy));
+      const fySelect = document.getElementById('slicerFY');
+      if (fySelect) {
+        if (fys.length > 0) {
+          fySelect.innerHTML = fys.map((fy) => `<option value="${escapeHtml(fy)}">${escapeHtml(fy)}</option>`).join('');
+          if (!fys.includes(state.selectedFY)) {
+            state.selectedFY = fys[fys.length - 1];
+          }
+          fySelect.value = state.selectedFY;
+        } else {
+          fySelect.innerHTML = `<option value="FY2026">FY2026</option>`;
+        }
+      }
+
+      const monthSelect = document.getElementById('slicerMonth');
+      if (monthSelect) {
+        monthSelect.innerHTML = MONTHS.map((m) => `<option value="${m.idx}">${m.label} (${m.code})</option>`).join('');
+        monthSelect.value = String(state.selectedMonthIdx);
+      }
+
+      const dimensionConfigs = [
+        { id: 'slicerSubtrade', key: 'subtrade', label: 'All Subtrades' },
+        { id: 'slicerAreaSalesIn', key: 'areaSalesIn', label: 'All Area by sales-in' },
+        { id: 'slicerSSN', key: 'ssn', label: 'All SSN' },
+        { id: 'slicerProvince', key: 'province', label: 'All Provinces' },
+        { id: 'slicerAreaAccount', key: 'areaAccount', label: 'All Area by account' },
+      ];
+
+      dimensionConfigs.forEach(({ id, key, label }) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const values = Array.from(new Set(state.dbRows.map((r) => r[key]).filter(Boolean))).sort();
+        if (state.filters[key] !== 'ALL' && !values.includes(state.filters[key])) {
+          state.filters[key] = 'ALL';
+        }
+        el.innerHTML = `<option value="ALL">${label}</option>` +
+          values.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
+        el.value = state.filters[key];
+      });
+    }
+
+    function getDimensionFilteredRows() {
+      return state.dbRows.filter((r) => {
+        if (state.filters.subtrade !== 'ALL' && r.subtrade !== state.filters.subtrade) return false;
+        if (state.filters.areaSalesIn !== 'ALL' && r.areaSalesIn !== state.filters.areaSalesIn) return false;
+        if (state.filters.ssn !== 'ALL' && r.ssn !== state.filters.ssn) return false;
+        if (state.filters.province !== 'ALL' && r.province !== state.filters.province) return false;
+        if (state.filters.areaAccount !== 'ALL' && r.areaAccount !== state.filters.areaAccount) return false;
+        return true;
+      });
+    }
+
+    function getPriorFY(fyStr) {
+      const sortedFYs = sortFYLabels(state.dbRows.map((r) => r.fy));
+      const idx = sortedFYs.indexOf(fyStr);
+      if (idx > 0) {
+        return sortedFYs[idx - 1];
+      }
+
+      const match = String(fyStr || '').match(/(\d{4})/);
+      if (match) {
+        const prevYear = Number(match[1]) - 1;
+        return String(fyStr).replace(match[1], String(prevYear));
+      }
+
+      const twoDigitMatch = String(fyStr || '').match(/^(.*?)(\d{2})$/);
+      if (twoDigitMatch) {
+        const prevTwo = String((Number(twoDigitMatch[2]) + 99) % 100).padStart(2, '0');
+        return `${twoDigitMatch[1]}${prevTwo}`;
+      }
+      return null;
+    }
+
+    function sumPeriod(rows, fy, monthPredicate) {
+      let actual = 0;
+      let target = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if (r.fy === fy && monthPredicate(r.monthIdx)) {
+          actual += r.actualSales;
+          target += r.targetSales;
+        }
+      }
+      return { actual, target };
+    }
+
+    function computeMetrics(dimRows) {
+      const fy = state.selectedFY;
+      const priorFY = getPriorFY(fy);
+      const cutoff = state.selectedMonthIdx;
+      const cutoffOrder = getFyOrder(cutoff);
+
+      const isMonthMatch = state.mode === 'YTD'
+        ? (m) => getFyOrder(m) <= cutoffOrder
+        : (m) => m === cutoff;
+
+      const current = sumPeriod(dimRows, fy, isMonthMatch);
+      const lastYear = priorFY ? sumPeriod(dimRows, priorFY, isMonthMatch) : { actual: 0, target: 0 };
+
+      let prevMonth = { actual: 0, target: 0 };
+      const prevMonthMeta = cutoffOrder > 1 ? MONTHS.find((m) => m.fyOrder === cutoffOrder - 1) : null;
+      if (prevMonthMeta) {
+        prevMonth = sumPeriod(dimRows, fy, (m) => m === prevMonthMeta.idx);
+      } else if (priorFY) {
+        prevMonth = sumPeriod(dimRows, priorFY, (m) => m === 3);
+      }
+
+      const fullFY = sumPeriod(dimRows, fy, () => true);
+
+      const activeRows = dimRows.filter((r) => r.fy === fy && isMonthMatch(r.monthIdx));
+      const uniqueSSN = new Set(activeRows.map((r) => r.ssn).filter(Boolean));
+      const uniqueProvince = new Set(activeRows.map((r) => r.province).filter(Boolean));
+
+      const targetDiff = current.actual - current.target;
+      const achPct = current.target > 0 ? (current.actual / current.target) * 100 : 0;
+
+      const yoyDiff = current.actual - lastYear.actual;
+      const yoyPct = lastYear.actual > 0 ? ((current.actual - lastYear.actual) / lastYear.actual) * 100 : null;
+
+      const momDiff = current.actual - prevMonth.actual;
+      const momPct = prevMonth.actual > 0 ? ((current.actual - prevMonth.actual) / prevMonth.actual) * 100 : null;
+
+      return {
+        current,
+        lastYear,
+        prevMonth,
+        fullFY,
+        activeRows,
+        uniqueSSN,
+        uniqueProvince,
+        targetDiff,
+        achPct,
+        yoyDiff,
+        yoyPct,
+        momDiff,
+        momPct,
+      };
+    }
+
+    function renderKPIs(metrics) {
+      const monthObj = getMonthMeta(state.selectedMonthIdx);
+      const periodLabel = state.mode === 'YTD' ? `YTD (${monthObj.label})` : `${monthObj.label} Only`;
+
+      document.getElementById('activePeriodBadge').textContent = `${state.selectedFY} • ${state.mode} (${monthObj.label})`;
+      document.getElementById('kpiPeriodTag').textContent = state.mode;
+      document.getElementById('monthSlicerLabel').textContent = state.mode === 'YTD' ? 'YTD Thru:' : 'Month:';
+      document.getElementById('filteredRowCount').textContent = `Showing ${metrics.activeRows.length} rows (${periodLabel})`;
+
+      document.getElementById('kpiActualSales').textContent = formatTHB(metrics.current.actual);
+      document.getElementById('kpiTargetSub').textContent = `Target: ${formatTHB(metrics.current.target)}`;
+      document.getElementById('kpiAchBadge').textContent = `${metrics.achPct.toFixed(1)}%`;
+
+      const circumference = 2 * Math.PI * 15;
+      const clampedRatio = Math.max(0, Math.min(1, metrics.achPct / 100));
+      const ring = document.getElementById('kpiSalesRing');
+      ring.style.strokeDasharray = `${circumference}`;
+      ring.style.strokeDashoffset = `${circumference * (1 - clampedRatio)}`;
+      ring.style.stroke = metrics.achPct >= 100 ? '#10b981' : metrics.achPct >= 90 ? '#ff6b1a' : '#f43f5e';
+
+      const diffEl = document.getElementById('kpiTargetDiff');
+      diffEl.textContent = formatSignedTHB(metrics.targetDiff);
+      diffEl.className = `text-lg sm:text-xl font-extrabold ${metrics.targetDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
+
+      const rateEl = document.getElementById('kpiTargetRateText');
+      rateEl.textContent = `${metrics.achPct.toFixed(1)}% vs Target`;
+      rateEl.className = `text-xs font-semibold mt-0.5 ${metrics.achPct >= 100 ? 'text-emerald-400' : 'text-amber-400'}`;
+      document.getElementById('kpiQuotaStatus').textContent = metrics.achPct >= 100 ? 'Above Target' : 'Below Target';
+
+      const yoyPctEl = document.getElementById('kpiYoYPct');
+      yoyPctEl.textContent = formatSignedPct(metrics.yoyPct);
+      yoyPctEl.className = `text-lg sm:text-xl font-extrabold ${pctClass(metrics.yoyPct)}`;
+      document.getElementById('kpiYoYDiff').textContent = `${formatSignedTHB(metrics.yoyDiff)} vs LY`;
+      document.getElementById('kpiLYValue').textContent = formatTHB(metrics.lastYear.actual);
+
+      const momPctEl = document.getElementById('kpiMoMPct');
+      momPctEl.textContent = formatSignedPct(metrics.momPct);
+      momPctEl.className = `text-lg sm:text-xl font-extrabold ${pctClass(metrics.momPct)}`;
+      document.getElementById('kpiMoMDiff').textContent = `${formatSignedTHB(metrics.momDiff)} vs LM`;
+      document.getElementById('kpiLMValue').textContent = formatTHB(metrics.prevMonth.actual);
+
+      const ssnTotals = groupSum(metrics.activeRows, 'ssn');
+      const topSSN = ssnTotals[0];
+      document.getElementById('kpiSSNCount').textContent = String(metrics.uniqueSSN.size);
+      document.getElementById('kpiTopSSN').textContent = topSSN ? `Top: ${topSSN.key} (${formatTHB(topSSN.actual)})` : 'Top: —';
+      document.getElementById('kpiAvgPerSSN').textContent = metrics.uniqueSSN.size > 0
+        ? formatTHB(metrics.current.actual / metrics.uniqueSSN.size)
+        : '฿0';
+
+      const provTotals = groupSum(metrics.activeRows, 'province');
+      const topProv = provTotals[0];
+      document.getElementById('kpiProvinceCount').textContent = String(metrics.uniqueProvince.size);
+      document.getElementById('kpiTopProvince').textContent = topProv ? `Lead: ${topProv.key} (${formatTHB(topProv.actual)})` : 'Lead: —';
+      document.getElementById('kpiAvgPerProv').textContent = metrics.uniqueProvince.size > 0
+        ? formatTHB(metrics.current.actual / metrics.uniqueProvince.size)
+        : '฿0';
+
+      const targetBase = state.mode === 'YTD' ? metrics.current.target : metrics.fullFY.target;
+      const actualBase = state.mode === 'YTD' ? metrics.current.actual : metrics.fullFY.actual;
+      const sidePct = targetBase > 0 ? (actualBase / targetBase) * 100 : 0;
+      const sideGap = actualBase - targetBase;
+
+      document.getElementById('sidebarTargetTitle').textContent =
+        state.mode === 'YTD' ? `${state.selectedFY} YTD TARGET` : `${state.selectedFY} FULL YEAR TARGET`;
+      document.getElementById('sidebarTargetValue').textContent = formatTHB(targetBase);
+      document.getElementById('sidebarAchPct').textContent = `${sidePct.toFixed(1)}%`;
+      document.getElementById('sidebarProgressBar').style.width = `${Math.max(0, Math.min(100, sidePct))}%`;
+      document.getElementById('sidebarActualText').textContent = formatTHB(actualBase);
+      document.getElementById('sidebarGapText').textContent = formatSignedTHB(sideGap);
+
+      const badge = document.getElementById('sidebarStatusBadge');
+      if (sidePct >= 100) {
+        badge.textContent = 'Target Achieved';
+        badge.className = 'px-2 py-0.5 rounded-md font-semibold text-[11px] bg-emerald-500/15 text-emerald-300';
+      } else if (sidePct >= 85) {
+        badge.textContent = 'On Track';
+        badge.className = 'px-2 py-0.5 rounded-md font-semibold text-[11px] bg-orange-500/15 text-orange-300';
+      } else {
+        badge.textContent = 'Needs Push';
+        badge.className = 'px-2 py-0.5 rounded-md font-semibold text-[11px] bg-rose-500/15 text-rose-300';
+      }
+
+      const highlightEl = document.getElementById('performanceHighlightText');
+      if (topSSN && topProv) {
+        const yoyStr = formatSignedPct(metrics.yoyPct);
+        const momStr = formatSignedPct(metrics.momPct);
+        highlightEl.textContent = `${topSSN.key} (${topProv.key}) นำ Result ในมุมมอง ${periodLabel} โดยรวม YoY ${yoyStr} และ MoM ${momStr}`;
+      } else {
+        highlightEl.textContent = 'ไม่พบข้อมูลที่ตรงกับเงื่อนไข Slicer ที่เลือก กรุณาปรับตัวกรองใหม่';
+      }
+    }
+
+    // In-memory snapshot of the latest uploaded/updated `db` rows across views in this session
+    let latestSessionDbSnapshot = null;
+
+    function cloneDbRows(rows) {
+      return Array.isArray(rows) ? rows.map((r) => ({ ...r })) : [];
+    }
+
+    window.applyCloudDbRows = function applyCloudDbRows(rows, badgeLabel = 'Cloud DB') {
+      if (!Array.isArray(rows) || rows.length === 0) return;
+      const cloned = cloneDbRows(rows);
+      latestSessionDbSnapshot = cloneDbRows(cloned);
+      state.dbRows = cloned;
+      state.isCustomData = true;
+
+      const fys = sortFYLabels(cloned.map((r) => r.fy));
+      const latestFY = fys[fys.length - 1] || state.selectedFY;
+      const fyRows = cloned.filter((r) => r.fy === latestFY);
+      const monthCandidates = fyRows.length > 0 ? fyRows : cloned;
+      const maxMonthIdx = monthCandidates.reduce(
+        (bestM, r) => (getFyOrder(r.monthIdx) > getFyOrder(bestM) ? r.monthIdx : bestM),
+        4
+      );
+
+      state.selectedFY = latestFY;
+      state.selectedMonthIdx = maxMonthIdx;
+
+      const badge = document.getElementById('dataSourceBadge');
+      if (badge) badge.textContent = badgeLabel;
+
+      populateSlicers();
+      updateDashboard();
+    };
+
+    function applyLatestSessionSnapshotIfAvailable() {
+      if (Array.isArray(latestSessionDbSnapshot) && latestSessionDbSnapshot.length > 0) {
+        const rows = cloneDbRows(latestSessionDbSnapshot);
+        const fys = sortFYLabels(rows.map((r) => r.fy));
+        const latestFY = fys[fys.length - 1] || state.selectedFY;
+        const fyRows = rows.filter((r) => r.fy === latestFY);
+        const monthCandidates = fyRows.length > 0 ? fyRows : rows;
+        const maxMonthIdx = monthCandidates.reduce(
+          (bestM, r) => (getFyOrder(r.monthIdx) > getFyOrder(bestM) ? r.monthIdx : bestM),
+          4
+        );
+
+        state.dbRows = rows;
+        state.isCustomData = true;
+        state.selectedFY = latestFY;
+        state.selectedMonthIdx = maxMonthIdx;
+
+        const badge = document.getElementById('dataSourceBadge');
+        if (badge) badge.textContent = 'Updated DB';
+      }
+    }
+
+    const WINDOW_DB_STORAGE_KEY = 'BRANCH_SALES_DB_V3_WINDOW_SNAPSHOT';
+
+    function persistRowsToWindowName(rows, sourceLabel = 'Uploaded DB') {
+      try {
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        const payload = JSON.stringify({
+          sourceLabel,
+          savedAt: new Date().toISOString(),
+          rows: rows.map((r) => [
+            r.fy || '',
+            Number(r.monthIdx) || 4,
+            r.subtrade || 'Unspecified',
+            r.areaSalesIn || 'Unspecified',
+            r.ssn || 'Unspecified',
+            r.province || 'Unspecified',
+            r.areaAccount || 'Unspecified',
+            Number(r.actualSales) || 0,
+            Number(r.targetSales) || 0,
+          ]),
+        });
+        window.name = `${WINDOW_DB_STORAGE_KEY}:${payload}`;
+      } catch (_err) {
+        // Ignore if window.name size limit is exceeded on very large datasets
+      }
+    }
+
+    function restoreRowsFromWindowName() {
+      try {
+        const raw = String(window.name || '');
+        const prefix = `${WINDOW_DB_STORAGE_KEY}:`;
+        if (!raw.startsWith(prefix)) return null;
+        const parsed = JSON.parse(raw.slice(prefix.length));
+        if (!parsed || !Array.isArray(parsed.rows) || parsed.rows.length === 0) return null;
+
+        const restored = parsed.rows
+          .map((item) => {
+            if (!Array.isArray(item)) return null;
+            const monthIdx = Number(item[1]) || 4;
+            const meta = getMonthMeta(monthIdx);
+            return {
+              sheet: 'db',
+              fy: String(item[0] || 'FY2026'),
+              monthIdx,
+              monthLabel: meta.label,
+              subtrade: String(item[2] || 'Unspecified'),
+              areaSalesIn: String(item[3] || 'Unspecified'),
+              ssn: String(item[4] || 'Unspecified'),
+              province: String(item[5] || 'Unspecified'),
+              areaAccount: String(item[6] || 'Unspecified'),
+              actualSales: Number(item[7]) || 0,
+              targetSales: Number(item[8]) || 0,
+            };
+          })
+          .filter(Boolean);
+
+        if (restored.length === 0) return null;
+        return {
+          rows: restored,
+          sourceLabel: parsed.sourceLabel || 'Uploaded DB',
+        };
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    function applyAccessModeUI() {
+      const adminControls = document.getElementById('adminUploadControls');
+      const viewerNotice = document.getElementById('viewerNoticeBox');
+      const shareLinksPanel = document.getElementById('shareLinksPanel');
+      const sandboxWarning = document.getElementById('sandboxLinkWarning');
+      const toggleModeBtn = document.getElementById('toggleModeInPlaceBtn');
+      const viewerInput = document.getElementById('viewerShareUrlInput');
+      const adminInput = document.getElementById('adminShareUrlInput');
+
+      const { viewerUrl, adminUrl, isSandboxBlob } = buildShareUrls();
+      if (viewerInput) viewerInput.value = viewerUrl;
+      if (adminInput) adminInput.value = adminUrl;
+      if (sandboxWarning) {
+        sandboxWarning.classList.toggle('hidden', !isSandboxBlob);
+      }
+
+      if (toggleModeBtn) {
+        toggleModeBtn.textContent = state.isViewerMode ? 'สลับเป็น Admin' : 'สลับเป็น Viewer';
+      }
+
+      if (state.isViewerMode) {
+        adminControls?.classList.add('hidden');
+        viewerNotice?.classList.remove('hidden');
+        shareLinksPanel?.classList.remove('hidden');
+      } else {
+        adminControls?.classList.remove('hidden');
+        viewerNotice?.classList.add('hidden');
+        shareLinksPanel?.classList.remove('hidden');
+      }
+    }
+
+    function groupSum(rows, field) {
+      const map = new Map();
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const key = r[field] || 'Unspecified';
+        if (!map.has(key)) {
+          map.set(key, { key, actual: 0, target: 0 });
+        }
+        const item = map.get(key);
+        item.actual += r.actualSales;
+        item.target += r.targetSales;
+      }
+      return Array.from(map.values()).sort((a, b) => b.actual - a.actual);
+    }
+
+    function renderAreaSalesInBars(activeRows) {
+      const container = document.getElementById('areaSalesInBars');
+      const groups = groupSum(activeRows, 'areaSalesIn');
+
+      if (groups.length === 0) {
+        container.innerHTML = `<div class="text-xs text-slate-400 py-8 text-center">No data for selected slicers</div>`;
+        return;
+      }
+
+      const maxActual = Math.max(...groups.map((g) => g.actual), 1);
+
+      container.innerHTML = groups.map((g) => {
+        const ratio = Math.max(0, Math.min(1, g.actual / maxActual));
+        const widthPct = Math.max(48, Math.pow(ratio, 0.22) * 100);
+        const ach = g.target > 0 ? (g.actual / g.target) * 100 : 0;
+        const isSelected = state.filters.areaSalesIn === g.key;
+        const barColor = ach >= 100
+          ? 'from-emerald-500 to-cyan-400'
+          : ach >= 90
+            ? 'from-sky-500 to-blue-400'
+            : 'from-orange-500 to-amber-400';
+
+        return `
+          <button type="button" data-area-sales-in="${escapeHtml(g.key)}" class="area-bar-btn w-full text-left group p-2 rounded-xl transition ${isSelected ? 'bg-orange-500/15 ring-1 ring-orange-500/40' : 'hover:bg-[#132038]'}">
+            <div class="flex items-center justify-between text-xs mb-1">
+              <span class="font-bold text-slate-200 group-hover:text-white flex items-center gap-1.5">
+                <span>${escapeHtml(g.key)}</span>
+                ${isSelected ? '<span class="text-[10px] px-1.5 py-0.2 rounded bg-orange-500 text-white">Active</span>' : ''}
+              </span>
+              <span class="font-bold text-white">${formatTHB(g.actual)} <span class="text-[11px] font-semibold ${ach >= 100 ? 'text-emerald-400' : 'text-slate-400'}">(${ach.toFixed(0)}%)</span></span>
+            </div>
+            <div class="w-full h-2.5 rounded-full bg-[#0a101d] overflow-hidden border border-[#1c2c47]">
+              <div class="h-full rounded-full bg-gradient-to-r ${barColor} transition-all duration-500" style="width: ${widthPct.toFixed(1)}%"></div>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      container.querySelectorAll('.area-bar-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.getAttribute('data-area-sales-in');
+          state.filters.areaSalesIn = state.filters.areaSalesIn === val ? 'ALL' : val;
+          document.getElementById('slicerAreaSalesIn').value = state.filters.areaSalesIn;
+          updateDashboard();
+        });
+      });
+    }
+
+    function renderSubtradeDonut(dimRows, activeRows) {
+      const svg = document.getElementById('subtradeDonutSvg');
+      const legend = document.getElementById('subtradeLegend');
+      const groups = groupSum(activeRows, 'subtrade');
+      const totalActual = groups.reduce((acc, item) => acc + item.actual, 0);
+
+      document.getElementById('subtradeTotalLabel').textContent = formatTHB(totalActual);
+
+      if (groups.length === 0 || totalActual <= 0) {
+        svg.innerHTML = `<circle cx="60" cy="60" r="44" fill="none" stroke="#1e2d47" stroke-width="14"></circle>`;
+        legend.innerHTML = `<div class="text-xs text-slate-400">No Subtrade data</div>`;
+        document.getElementById('donutCenterPct').textContent = '0%';
+        document.getElementById('donutCenterLabel').textContent = 'No Data';
+        return;
+      }
+
+      const palette = ['#ff6b1a', '#2589ff', '#00c2e0', '#10b981', '#f59e0b', '#a855f7'];
+      const radius = 44;
+      const circumference = 2 * Math.PI * radius;
+      let offset = 0;
+
+      const priorFY = getPriorFY(state.selectedFY);
+      const cutoff = state.selectedMonthIdx;
+      const cutoffOrder = getFyOrder(cutoff);
+      const isMonthMatch = state.mode === 'YTD' ? (m) => getFyOrder(m) <= cutoffOrder : (m) => m === cutoff;
+
+      const arcs = groups.map((g, idx) => {
+        const share = g.actual / totalActual;
+        const dashLen = share * circumference;
+        const color = palette[idx % palette.length];
+        const circle = `<circle cx="60" cy="60" r="${radius}" fill="none" stroke="${color}" stroke-width="14" stroke-dasharray="${dashLen.toFixed(2)} ${circumference.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}"></circle>`;
+        offset += dashLen;
+
+        let yoyPct = null;
+        if (priorFY) {
+          const lyVal = dimRows
+            .filter((r) => r.fy === priorFY && isMonthMatch(r.monthIdx) && r.subtrade === g.key)
+            .reduce((s, r) => s + r.actualSales, 0);
+          if (lyVal > 0) yoyPct = ((g.actual - lyVal) / lyVal) * 100;
+        }
+
+        return { ...g, sharePct: share * 100, color, circle, yoyPct };
+      });
+
+      svg.innerHTML = `<circle cx="60" cy="60" r="${radius}" fill="none" stroke="#18243b" stroke-width="14"></circle>` +
+        arcs.map((a) => a.circle).join('');
+
+      document.getElementById('donutCenterPct').textContent = `${arcs[0].sharePct.toFixed(0)}%`;
+      document.getElementById('donutCenterLabel').textContent = arcs[0].key;
+
+      legend.innerHTML = arcs.map((a) => {
+        const isSelected = state.filters.subtrade === a.key;
+        return `
+          <button type="button" data-subtrade="${escapeHtml(a.key)}" class="subtrade-btn w-full flex items-center justify-between gap-2 text-left px-2 py-1 rounded-lg transition ${isSelected ? 'bg-orange-500/15 ring-1 ring-orange-500/40' : 'hover:bg-[#132038]'}">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${a.color}"></span>
+              <span class="text-xs font-semibold text-slate-200 truncate">${escapeHtml(a.key)}</span>
+            </div>
+            <div class="text-right shrink-0">
+              <span class="text-xs font-bold text-white">${a.sharePct.toFixed(1)}%</span>
+              <span class="block text-[10px] font-semibold ${pctClass(a.yoyPct)}">YoY ${formatSignedPct(a.yoyPct)}</span>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      legend.querySelectorAll('.subtrade-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.getAttribute('data-subtrade');
+          state.filters.subtrade = state.filters.subtrade === val ? 'ALL' : val;
+          document.getElementById('slicerSubtrade').value = state.filters.subtrade;
+          updateDashboard();
+        });
+      });
+    }
+
+    function renderAreaAccount(activeRows) {
+      const container = document.getElementById('areaAccountList');
+      const groups = groupSum(activeRows, 'areaAccount');
+      const total = groups.reduce((s, g) => s + g.actual, 0);
+
+      if (groups.length === 0 || total <= 0) {
+        container.innerHTML = `<div class="text-xs text-slate-400 py-4 text-center">No Account Area data</div>`;
+        return;
+      }
+
+      const colors = ['bg-orange-500', 'bg-sky-400', 'bg-emerald-400', 'bg-amber-400'];
+
+      container.innerHTML = groups.map((g, idx) => {
+        const sharePct = (g.actual / total) * 100;
+        const isSelected = state.filters.areaAccount === g.key;
+        return `
+          <button type="button" data-area-account="${escapeHtml(g.key)}" class="account-btn w-full text-left p-2 rounded-xl transition ${isSelected ? 'bg-orange-500/15 ring-1 ring-orange-500/40' : 'hover:bg-[#132038]'}">
+            <div class="flex items-center justify-between text-xs mb-1">
+              <span class="font-semibold text-slate-200 truncate">${escapeHtml(g.key)}</span>
+              <span class="font-bold text-white">${sharePct.toFixed(1)}%</span>
+            </div>
+            <div class="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
+              <span>${formatTHB(g.actual)}</span>
+              <span>Target: ${formatTHB(g.target)}</span>
+            </div>
+            <div class="w-full h-2 rounded-full bg-[#0a101d] overflow-hidden">
+              <div class="h-full rounded-full ${colors[idx % colors.length]} transition-all duration-500" style="width: ${sharePct.toFixed(1)}%"></div>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      container.querySelectorAll('.account-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.getAttribute('data-area-account');
+          state.filters.areaAccount = state.filters.areaAccount === val ? 'ALL' : val;
+          document.getElementById('slicerAreaAccount').value = state.filters.areaAccount;
+          updateDashboard();
+        });
+      });
+    }
+
+    function renderMonthlyTrajectory(dimRows) {
+      const canvas = document.getElementById('monthlyTrajectoryCanvas');
+      const parent = canvas.parentElement;
+      const dpr = window.devicePixelRatio || 1;
+      const width = parent.clientWidth;
+      const height = parent.clientHeight;
+
+      canvas.width = Math.max(1, Math.floor(width * dpr));
+      canvas.height = Math.max(1, Math.floor(height * dpr));
+
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, width, height);
+
+      const fy = state.selectedFY;
+      const priorFY = getPriorFY(fy);
+      const cutoffOrder = getFyOrder(state.selectedMonthIdx);
+      const ytdMonths = MONTHS.filter((m) => m.fyOrder <= cutoffOrder);
+      const plotMonths = ytdMonths.length > 0 ? ytdMonths : [MONTHS[0]];
+
+      // Ordered April (fyOrder 1) through selected YTD month only
+      const seriesActual = plotMonths.map((m) =>
+        sumPeriod(dimRows, fy, (idx) => idx === m.idx).actual
+      );
+      const seriesLY = plotMonths.map((m) =>
+        priorFY ? sumPeriod(dimRows, priorFY, (idx) => idx === m.idx).actual : 0
+      );
+      const seriesTarget = plotMonths.map((m) =>
+        sumPeriod(dimRows, fy, (idx) => idx === m.idx).target
+      );
+
+      let peakIdx = 0;
+      for (let i = 1; i < seriesActual.length; i++) {
+        if (seriesActual[i] > seriesActual[peakIdx]) peakIdx = i;
+      }
+      const avgVal = seriesActual.reduce((a, b) => a + b, 0) / seriesActual.length;
+      document.getElementById('trajectoryPeakText').textContent =
+        `Peak YTD Month: ${plotMonths[peakIdx].label} (${formatTHB(seriesActual[peakIdx])})`;
+      document.getElementById('trajectoryAvgText').textContent = `YTD Avg/Mo: ${formatTHB(avgVal)}`;
+
+      // Reserve extra right padding so lines, points, and end-month labels stay comfortably inside the card
+      const pad = { top: 16, right: 34, bottom: 28, left: 48 };
+      const plotW = Math.max(20, width - pad.left - pad.right);
+      const plotH = Math.max(20, height - pad.top - pad.bottom);
+      const maxVal = Math.max(...seriesActual, ...seriesLY, ...seriesTarget, 1) * 1.12;
+
+      const xPos = (i) =>
+        plotMonths.length > 1
+          ? pad.left + (i / (plotMonths.length - 1)) * plotW
+          : pad.left + plotW / 2;
+      const yPos = (v) => pad.top + plotH - (v / maxVal) * plotH;
+
+      ctx.font = '10px Inter, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      const ticks = 4;
+      for (let t = 0; t <= ticks; t++) {
+        const val = (maxVal / ticks) * t;
+        const y = yPos(val);
+        ctx.strokeStyle = '#1b2942';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(width - pad.right, y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(formatTHB(val).replace('฿', ''), pad.left - 6, y);
+      }
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      plotMonths.forEach((m, i) => {
+        const isSelected = m.idx === state.selectedMonthIdx;
+        const rawX = xPos(i);
+        const clampedX = Math.max(pad.left + 8, Math.min(width - pad.right - 8, rawX));
+        ctx.fillStyle = isSelected ? '#ff944d' : '#94a3b8';
+        ctx.font = isSelected ? 'bold 10px Inter, sans-serif' : '10px Inter, sans-serif';
+        ctx.fillText(m.label, clampedX, height - pad.bottom + 8);
+      });
+
+      // Clip plotting area strictly inside this canvas so lines/points never overflow into adjacent cards
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pad.left - 6, pad.top - 6, Math.max(10, plotW + 12), Math.max(10, plotH + 12));
+      ctx.clip();
+
+      function drawLine(arr, color, dashed = false) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = dashed ? 1.8 : 2.5;
+        if (dashed) ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        arr.forEach((val, i) => {
+          const x = xPos(i);
+          const y = yPos(val);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+      grad.addColorStop(0, 'rgba(255, 107, 26, 0.28)');
+      grad.addColorStop(1, 'rgba(255, 107, 26, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      seriesActual.forEach((val, i) => {
+        const x = xPos(i);
+        const y = yPos(val);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.lineTo(xPos(seriesActual.length - 1), pad.top + plotH);
+      ctx.lineTo(xPos(0), pad.top + plotH);
+      ctx.closePath();
+      ctx.fill();
+
+      drawLine(seriesLY, '#38bdf8', true);
+      drawLine(seriesTarget, '#10b981', true);
+      drawLine(seriesActual, '#ff6b1a', false);
+
+      seriesActual.forEach((val, i) => {
+        const x = xPos(i);
+        const y = yPos(val);
+        const isSelected = plotMonths[i].idx === state.selectedMonthIdx;
+        ctx.beginPath();
+        ctx.arc(x, y, isSelected ? 5 : 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = isSelected ? '#ffffff' : '#ff6b1a';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ff6b1a';
+        ctx.stroke();
+      });
+
+      ctx.restore();
+    }
+
+    function renderPerformanceTable(dimRows) {
+      const tbody = document.getElementById('performanceTableBody');
+      const field = state.tableGroup;
+      const fy = state.selectedFY;
+      const priorFY = getPriorFY(fy);
+      const cutoff = state.selectedMonthIdx;
+      const cutoffOrder = getFyOrder(cutoff);
+
+      const isMonthMatch = state.mode === 'YTD' ? (m) => getFyOrder(m) <= cutoffOrder : (m) => m === cutoff;
+      const prevMonthMeta = cutoffOrder > 1 ? MONTHS.find((m) => m.fyOrder === cutoffOrder - 1) : null;
+      const prevMonthPred = prevMonthMeta
+        ? (r) => r.fy === fy && r.monthIdx === prevMonthMeta.idx
+        : (r) => priorFY && r.fy === priorFY && r.monthIdx === 3;
+
+      const map = new Map();
+
+      function ensureGroup(key) {
+        if (!map.has(key)) {
+          map.set(key, { key, actual: 0, target: 0, lyActual: 0, lmActual: 0 });
+        }
+        return map.get(key);
+      }
+
+      dimRows.forEach((r) => {
+        const key = r[field] || 'Unspecified';
+        if (r.fy === fy && isMonthMatch(r.monthIdx)) {
+          const item = ensureGroup(key);
+          item.actual += r.actualSales;
+          item.target += r.targetSales;
+        }
+        if (priorFY && r.fy === priorFY && isMonthMatch(r.monthIdx)) {
+          const item = ensureGroup(key);
+          item.lyActual += r.actualSales;
+        }
+        if (prevMonthPred(r)) {
+          const item = ensureGroup(key);
+          item.lmActual += r.actualSales;
+        }
+      });
+
+      let rows = Array.from(map.values()).map((item) => {
+        const achPct = item.target > 0 ? (item.actual / item.target) * 100 : 0;
+        const yoyPct = item.lyActual > 0 ? ((item.actual - item.lyActual) / item.lyActual) * 100 : null;
+        const momPct = item.lmActual > 0 ? ((item.actual - item.lmActual) / item.lmActual) * 100 : null;
+        return { ...item, achPct, yoyPct, momPct };
+      });
+
+      const q = state.tableSearch.trim().toLowerCase();
+      if (q) {
+        rows = rows.filter((r) => String(r.key).toLowerCase().includes(q));
+      }
+
+      rows.sort((a, b) => {
+        switch (state.tableSort) {
+          case 'ach_desc':
+            return b.achPct - a.achPct;
+          case 'yoy_desc':
+            return (b.yoyPct ?? -9999) - (a.yoyPct ?? -9999);
+          case 'mom_desc':
+            return (b.momPct ?? -9999) - (a.momPct ?? -9999);
+          case 'actual_desc':
+          default:
+            return b.actual - a.actual;
+        }
+      });
+
+      document.getElementById('tableSummaryNote').textContent = `Showing ${rows.length} groups (${field})`;
+
+      if (rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="6" class="py-8 text-center text-slate-400">No matching records found</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = rows.map((r) => {
+        const achBadgeClass = r.achPct >= 100
+          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+          : r.achPct >= 90
+            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+            : 'bg-rose-500/15 text-rose-300 border border-rose-500/30';
+
+        return `
+          <tr class="hover:bg-[#132038]/80 transition">
+            <td class="py-2.5 px-3 font-semibold text-white whitespace-nowrap">${escapeHtml(r.key)}</td>
+            <td class="py-2.5 px-3 text-right font-bold text-slate-100 whitespace-nowrap">${formatTHB(r.actual)}</td>
+            <td class="py-2.5 px-3 text-right text-slate-400 whitespace-nowrap">${formatTHB(r.target)}</td>
+            <td class="py-2.5 px-3 text-right whitespace-nowrap">
+              <span class="px-2 py-0.5 rounded-md text-[11px] font-bold ${achBadgeClass}">${r.achPct.toFixed(1)}%</span>
+            </td>
+            <td class="py-2.5 px-3 text-right font-semibold whitespace-nowrap ${pctClass(r.yoyPct)}">${formatSignedPct(r.yoyPct)}</td>
+            <td class="py-2.5 px-3 text-right font-semibold whitespace-nowrap ${pctClass(r.momPct)}">${formatSignedPct(r.momPct)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function updateDashboard() {
+      const dimRows = getDimensionFilteredRows();
+      const metrics = computeMetrics(dimRows);
+
+      renderKPIs(metrics);
+      renderAreaSalesInBars(metrics.activeRows);
+      renderSubtradeDonut(dimRows, metrics.activeRows);
+      renderAreaAccount(metrics.activeRows);
+      renderMonthlyTrajectory(dimRows);
+      renderPerformanceTable(dimRows);
+    }
+
+    /**
+     * Parses a 2D matrix from sheet `db`, binding `Result` -> actualSales and `Target` -> targetSales.
+     * Processes rows in chunks so large database workbooks update progress smoothly without freezing.
+     */
+    async function parseMatrixToDbRows(matrix, onProgress = null) {
+      if (!Array.isArray(matrix) || matrix.length < 2) {
+        throw new Error('ไม่พบแถวข้อมูลในชีท db (ต้องมีหัวตารางอย่างน้อย 1 แถวและข้อมูล 1 แถว)');
+      }
+
+      if (typeof onProgress === 'function') onProgress(32, 'กำลังตรวจสอบโครงสร้างชีท db...');
+      await yieldToBrowser();
+
+      let headerRowIndex = 0;
+      const knownHeaderTokens = [
+        'fy', 'fyy', 'fiscalyear', 'year', 'month', 'mth', 'period', 'date',
+        'subtrade', 'areasalesin', 'areabysalesin', 'area', 'ssn',
+        'province', 'areaaccount', 'areabyaccount', 'result', 'target', 'actual', 'sales'
+      ];
+
+      const scanLimit = Math.min(15, matrix.length);
+      for (let r = 0; r < scanLimit; r++) {
+        const rowArr = matrix[r];
+        if (!Array.isArray(rowArr)) continue;
+        const normalizedCells = rowArr.map((h) =>
+          String(h ?? '').toLowerCase().replace(/[^a-z0-9ก-ฮ]/g, '')
+        );
+        const matchCount = normalizedCells.filter((cell) =>
+          knownHeaderTokens.some((tok) => cell.includes(tok))
+        ).length;
+        if (matchCount >= 2) {
+          headerRowIndex = r;
+          break;
+        }
+      }
+
+      const headerRow = Array.isArray(matrix[headerRowIndex]) ? matrix[headerRowIndex] : [];
+      const rawHeaders = headerRow.map((h) =>
+        String(h ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+      );
+
+      const findCol = (candidates) => {
+        for (const c of candidates) {
+          const exactIdx = rawHeaders.indexOf(c);
+          if (exactIdx !== -1) return exactIdx;
+        }
+        for (const c of candidates) {
+          const partialIdx = rawHeaders.findIndex((h) => h && h.includes(c));
+          if (partialIdx !== -1) return partialIdx;
+        }
+        return -1;
+      };
+
+      const colFY = findCol(['fy', 'fyy', 'fiscalyear', 'fyear', 'year']);
+      const colMonth = findCol(['month', 'monthidx', 'mth', 'period', 'monthname', 'date', 'ym', 'yyyymm']);
+      const colSubtrade = findCol(['subtrade', 'subtradechannel', 'subtrd']);
+      const colAreaSalesIn = findCol(['areabysalesin', 'areasalesin', 'areains', 'salesinarea']);
+      const colSSN = findCol(['ssn', 'branch', 'branchcode', 'store']);
+      const colProvince = findCol(['province', 'prov']);
+      const colAreaAccount = findCol(['areabyaccount', 'areaaccount', 'accountarea']);
+      const colTarget = findCol(['target', 'targetsales', 'quota', 'budget', 'plan']);
+
+      // Prioritize `Result` as actual sales (`actualSales`), falling back to actual/sales aliases while excluding `Target`
+      const actualCandidates = ['result', 'actualsales', 'salesout', 'actual', 'netsales', 'revenue', 'sales', 'amt', 'amount', 'value'];
+      let colActual = -1;
+      for (const cand of actualCandidates) {
+        const normCand = cand.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const idx = rawHeaders.findIndex((h, i) => i !== colTarget && (h === normCand || h.includes(normCand)));
+        if (idx !== -1) {
+          colActual = idx;
+          break;
+        }
+      }
+
+      if (colActual === -1) {
+        throw new Error('ไม่พบคอลัมน์ Result / ยอดขายจริง ในชีท db');
+      }
+
+      const cleanNum = (v) => {
+        if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+        if (v === null || v === undefined || String(v).trim() === '') return 0;
+        const str = String(v).trim();
+        const isParenNeg = /^\(.*\)$/.test(str);
+        const stripped = str.replace(/,/g, '').replace(/[^0-9.-]/g, '');
+        const n = parseFloat(stripped);
+        if (!Number.isFinite(n)) return 0;
+        return isParenNeg ? -Math.abs(n) : n;
+      };
+
+      const resolveMonthIdx = (rawVal) => {
+        if (rawVal === null || rawVal === undefined || String(rawVal).trim() === '') return 4;
+        if (typeof rawVal === 'number') {
+          if (rawVal >= 1 && rawVal <= 12) return Math.round(rawVal);
+          if (rawVal >= 100 && rawVal <= 9999) {
+            const strNum = String(Math.round(rawVal));
+            const tailTwo = parseInt(strNum.slice(-2), 10);
+            if (tailTwo >= 1 && tailTwo <= 12) return tailTwo;
+          }
+        }
+
+        const s = String(rawVal).trim().toLowerCase();
+        const ymMatch = s.match(/(?:19|20)\d{2}[-/]?([01]\d)/);
+        if (ymMatch) {
+          const mNum = parseInt(ymMatch[1], 10);
+          if (mNum >= 1 && mNum <= 12) return mNum;
+        }
+
+        const monthAliases = [
+          { idx: 1, keys: ['jan', 'january', 'ม.ค.', 'มกราคม'] },
+          { idx: 2, keys: ['feb', 'february', 'ก.พ.', 'กุมภาพันธ์'] },
+          { idx: 3, keys: ['mar', 'march', 'มี.ค.', 'มีนาคม'] },
+          { idx: 4, keys: ['apr', 'april', 'เม.ย.', 'เมษายน'] },
+          { idx: 5, keys: ['may', 'พ.ค.', 'พฤษภาคม'] },
+          { idx: 6, keys: ['jun', 'june', 'มิ.ย.', 'มิถุนายน'] },
+          { idx: 7, keys: ['jul', 'july', 'ก.ค.', 'กรกฎาคม'] },
+          { idx: 8, keys: ['aug', 'august', 'ส.ค.', 'สิงหาคม'] },
+          { idx: 9, keys: ['sep', 'sept', 'september', 'ก.ย.', 'กันยายน'] },
+          { idx: 10, keys: ['oct', 'october', 'ต.ค.', 'ตุลาคม'] },
+          { idx: 11, keys: ['nov', 'november', 'พ.ย.', 'พฤศจิกายน'] },
+          { idx: 12, keys: ['dec', 'december', 'ธ.ค.', 'ธันวาคม'] },
+        ];
+        for (const item of monthAliases) {
+          if (item.keys.some((k) => s === k || s.startsWith(`${k} `) || s.startsWith(`${k}-`) || s.startsWith(`${k}/`))) {
+            return item.idx;
+          }
+        }
+
+        const fyMonthMatch = s.match(/^m(?:onth)?[\s_-]*0?([1-9]|1[0-2])$/);
+        if (fyMonthMatch) {
+          const fyStep = parseInt(fyMonthMatch[1], 10);
+          const mapped = MONTHS.find((m) => m.fyOrder === fyStep);
+          if (mapped) return mapped.idx;
+        }
+
+        const digitsOnly = parseInt(s.replace(/\D/g, ''), 10);
+        if (digitsOnly >= 1 && digitsOnly <= 12) return digitsOnly;
+        return 4;
+      };
+
+      const parsed = [];
+      const startRow = headerRowIndex + 1;
+      const totalRows = Math.max(1, matrix.length - startRow);
+      const chunkSize = 2500;
+
+      for (let i = startRow; i < matrix.length; i++) {
+        const cols = matrix[i];
+        if (!Array.isArray(cols) || cols.length === 0) continue;
+
+        const actualSales = cleanNum(cols[colActual]);
+        const targetSales = colTarget >= 0 ? cleanNum(cols[colTarget]) : 0;
+
+        const hasDim =
+          (colSSN >= 0 && String(cols[colSSN] ?? '').trim() !== '') ||
+          (colProvince >= 0 && String(cols[colProvince] ?? '').trim() !== '') ||
+          (colSubtrade >= 0 && String(cols[colSubtrade] ?? '').trim() !== '');
+
+        if (!hasDim && actualSales === 0 && targetSales === 0) continue;
+
+        let fyRaw = colFY >= 0 && cols[colFY] !== undefined && cols[colFY] !== null ? String(cols[colFY]).trim() : '';
+        if (!fyRaw && colMonth >= 0 && cols[colMonth]) {
+          const yrMatch = String(cols[colMonth]).match(/((?:19|20)\d{2})/);
+          if (yrMatch) fyRaw = `FY${yrMatch[1]}`;
+        }
+        if (!fyRaw) fyRaw = 'FY2026';
+
+        let normalizedFY = fyRaw.replace(/\s+/g, '');
+        if (/^fy/i.test(normalizedFY)) {
+          normalizedFY = normalizedFY.toUpperCase();
+        } else if (/^\d{2,4}$/.test(normalizedFY)) {
+          normalizedFY = `FY${normalizedFY}`;
+        }
+
+        const monthIdx = colMonth >= 0 ? resolveMonthIdx(cols[colMonth]) : 4;
+        const mObj = getMonthMeta(monthIdx);
+
+        parsed.push({
+          sheet: 'db',
+          fy: normalizedFY,
+          monthIdx,
+          monthLabel: mObj.label,
+          subtrade: colSubtrade >= 0 && String(cols[colSubtrade] ?? '').trim() ? String(cols[colSubtrade]).trim() : 'Unspecified',
+          areaSalesIn: colAreaSalesIn >= 0 && String(cols[colAreaSalesIn] ?? '').trim() ? String(cols[colAreaSalesIn]).trim() : 'Unspecified',
+          ssn: colSSN >= 0 && String(cols[colSSN] ?? '').trim() ? String(cols[colSSN]).trim() : 'Unspecified',
+          province: colProvince >= 0 && String(cols[colProvince] ?? '').trim() ? String(cols[colProvince]).trim() : 'Unspecified',
+          areaAccount: colAreaAccount >= 0 && String(cols[colAreaAccount] ?? '').trim() ? String(cols[colAreaAccount]).trim() : 'Unspecified',
+          actualSales,
+          targetSales,
+        });
+
+        if ((i - startRow) % chunkSize === 0 && typeof onProgress === 'function') {
+          const ratio = (i - startRow) / totalRows;
+          const pct = 35 + ratio * 35;
+          onProgress(pct, 'กำลังแปลงข้อมูลชีท db...', `ประมวลผลแล้ว ${parsed.length.toLocaleString('en-US')} แถว`);
+          await yieldToBrowser();
+        }
+      }
+
+      if (parsed.length === 0) {
+        throw new Error('ไม่พบแถวข้อมูลที่ใช้งานได้ในชีท db');
+      }
+
+      return parsed;
+    }
+
+    async function parseCsvToDbRows(csvText, onProgress = null) {
+      if (typeof onProgress === 'function') onProgress(22, 'กำลังแยกข้อมูลไฟล์ CSV...');
+      await yieldToBrowser();
+
+      const text = String(csvText || '').replace(/^\uFEFF/, '');
+      if (!text.trim()) {
+        throw new Error('ไฟล์ CSV ว่างเปล่า');
+      }
+
+      const firstLine = text.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+      let delimiter = ',';
+      if (firstLine.includes('\t') && !firstLine.includes(',')) {
+        delimiter = '\t';
+      } else if (firstLine.includes(';') && !firstLine.includes(',')) {
+        delimiter = ';';
+      }
+
+      const matrix = [];
+      let row = [];
+      let cur = '';
+      let inQuotes = false;
+
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const next = text[i + 1];
+
+        if (ch === '"') {
+          if (inQuotes && next === '"') {
+            cur += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === delimiter && !inQuotes) {
+          row.push(cur.trim());
+          cur = '';
+        } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
+          if (ch === '\r' && next === '\n') i++;
+          row.push(cur.trim());
+          cur = '';
+          if (row.some((cell) => cell !== '')) {
+            matrix.push(row);
+          }
+          row = [];
+        } else {
+          cur += ch;
+        }
+      }
+
+      if (cur.length > 0 || row.length > 0) {
+        row.push(cur.trim());
+        if (row.some((cell) => cell !== '')) {
+          matrix.push(row);
+        }
+      }
+
+      if (matrix.length < 2) {
+        throw new Error('ไฟล์ CSV ต้องมีหัวตารางและข้อมูลอย่างน้อย 1 แถว');
+      }
+
+      return parseMatrixToDbRows(matrix, onProgress);
+    }
+
+    async function parseExcelBufferToDbRows(arrayBuffer, onProgress = null) {
+      if (typeof XLSX === 'undefined') {
+        throw new Error('ไม่พบไลบรารีอ่านไฟล์ Excel (SheetJS) กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือใช้ไฟล์ CSV');
+      }
+      if (typeof onProgress === 'function') onProgress(22, 'กำลังเปิดสมุดงาน Excel...');
+      await yieldToBrowser();
+
+      const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+      const sheetNames = workbook.SheetNames || [];
+      const targetSheetName = sheetNames.find((name) => String(name).trim().toLowerCase() === 'db');
+
+      if (!targetSheetName) {
+        throw new Error(`ไม่พบชีทชื่อ "db" ในไฟล์นี้ (ชีทที่มี: ${sheetNames.join(', ') || 'ไม่มี'})`);
+      }
+
+      if (typeof onProgress === 'function') onProgress(28, `กำลังดึงแถวจากชีท "${targetSheetName}"...`);
+      await yieldToBrowser();
+
+      const worksheet = workbook.Sheets[targetSheetName];
+      const matrix = XLSX.utils.sheet_to_json(worksheet, { header: 1, raw: true, defval: '' });
+      return parseMatrixToDbRows(matrix, onProgress);
+    }
+
+    function bindEvents() {
+      const btnYTD = document.getElementById('btnModeYTD');
+      const btnMonthly = document.getElementById('btnModeMonthly');
+
+      function syncModeButtons() {
+        if (state.mode === 'YTD') {
+          btnYTD.className = 'px-3.5 py-1.5 rounded-lg text-xs font-bold mode-pill-active transition';
+          btnMonthly.className = 'px-3.5 py-1.5 rounded-lg text-xs font-bold mode-pill-inactive transition';
+        } else {
+          btnMonthly.className = 'px-3.5 py-1.5 rounded-lg text-xs font-bold mode-pill-active transition';
+          btnYTD.className = 'px-3.5 py-1.5 rounded-lg text-xs font-bold mode-pill-inactive transition';
+        }
+      }
+
+      btnYTD.addEventListener('click', () => {
+        state.mode = 'YTD';
+        syncModeButtons();
+        updateDashboard();
+      });
+
+      btnMonthly.addEventListener('click', () => {
+        state.mode = 'Monthly';
+        syncModeButtons();
+        updateDashboard();
+      });
+
+      document.getElementById('slicerFY').addEventListener('change', (e) => {
+        state.selectedFY = e.target.value;
+        updateDashboard();
+      });
+
+      document.getElementById('slicerMonth').addEventListener('change', (e) => {
+        state.selectedMonthIdx = Number(e.target.value) || 1;
+        updateDashboard();
+      });
+
+      document.getElementById('slicerSubtrade').addEventListener('change', (e) => {
+        state.filters.subtrade = e.target.value;
+        updateDashboard();
+      });
+
+      document.getElementById('slicerAreaSalesIn').addEventListener('change', (e) => {
+        state.filters.areaSalesIn = e.target.value;
+        updateDashboard();
+      });
+
+      document.getElementById('slicerSSN').addEventListener('change', (e) => {
+        state.filters.ssn = e.target.value;
+        updateDashboard();
+      });
+
+      document.getElementById('slicerProvince').addEventListener('change', (e) => {
+        state.filters.province = e.target.value;
+        updateDashboard();
+      });
+
+      document.getElementById('slicerAreaAccount').addEventListener('change', (e) => {
+        state.filters.areaAccount = e.target.value;
+        updateDashboard();
+      });
+
+      document.getElementById('resetFiltersBtn').addEventListener('click', () => {
+        state.filters = {
+          subtrade: 'ALL',
+          areaSalesIn: 'ALL',
+          ssn: 'ALL',
+          province: 'ALL',
+          areaAccount: 'ALL',
+        };
+        populateSlicers();
+        updateDashboard();
+        showToast('รีเซ็ตตัวกรองมิติข้อมูลทั้งหมดเรียบร้อยแล้ว');
+      });
+
+      document.querySelectorAll('.group-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.tableGroup = btn.getAttribute('data-group') || 'ssn';
+          document.querySelectorAll('.group-btn').forEach((b) => {
+            b.className = 'group-btn px-2.5 py-1 rounded-md text-[11px] font-semibold text-slate-400 hover:text-white transition';
+          });
+          btn.className = 'group-btn px-2.5 py-1 rounded-md text-[11px] font-bold bg-sky-500 text-white transition';
+          updateDashboard();
+        });
+      });
+
+      document.getElementById('tableSearchInput').addEventListener('input', (e) => {
+        state.tableSearch = e.target.value || '';
+        renderPerformanceTable(getDimensionFilteredRows());
+      });
+
+      document.getElementById('tableSortSelect').addEventListener('change', (e) => {
+        state.tableSort = e.target.value || 'actual_desc';
+        renderPerformanceTable(getDimensionFilteredRows());
+      });
+
+      document.getElementById('csvFileInput').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+
+        const fileNameLower = file.name.toLowerCase();
+        const isExcel = fileNameLower.endsWith('.xlsx') || fileNameLower.endsWith('.xls');
+        const fileSizeMB = (file.size / (1024 * 1024)).toFixed(2);
+
+        setUploadProgress(5, 'กำลังอ่านไฟล์จากเครื่อง...', `${file.name} (${fileSizeMB} MB)`, 'active');
+
+        const reader = new FileReader();
+        reader.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            const readPct = 5 + (evt.loaded / evt.total) * 15;
+            setUploadProgress(readPct, 'กำลังโหลดไฟล์เข้าสู่หน่วยความจำ...', `${file.name} (${fileSizeMB} MB)`, 'active');
+          }
+        };
+
+        reader.onload = async (evt) => {
+          try {
+            setUploadProgress(20, 'เตรียมประมวลผลชีท db...', file.name, 'active');
+            let parsedRows;
+            if (isExcel) {
+              parsedRows = await parseExcelBufferToDbRows(evt.target.result, (pct, txt, detail) => {
+                setUploadProgress(pct, txt, detail, 'active');
+              });
+            } else {
+              parsedRows = await parseCsvToDbRows(String(evt.target.result || ''), (pct, txt, detail) => {
+                setUploadProgress(pct, txt, detail, 'active');
+              });
+            }
+
+            setUploadProgress(75, 'กำลังอัปเดตกราฟและตัวชี้วัด...', `${parsedRows.length.toLocaleString('en-US')} แถวจากชีท db`, 'active');
+            await yieldToBrowser();
+
+            state.dbRows = parsedRows;
+            state.isCustomData = true;
+            latestSessionDbSnapshot = cloneDbRows(parsedRows);
+            persistRowsToWindowName(parsedRows, isExcel ? 'Excel (db)' : 'CSV (db)');
+
+            const sortedFYs = sortFYLabels(parsedRows.map((r) => r.fy));
+            const latestFY = sortedFYs[sortedFYs.length - 1];
+            if (latestFY) state.selectedFY = latestFY;
+
+            const fyRows = parsedRows.filter((r) => r.fy === state.selectedFY);
+            const monthCandidates = fyRows.length > 0 ? fyRows : parsedRows;
+            const maxMonthIdx = monthCandidates.reduce(
+              (bestM, r) => (getFyOrder(r.monthIdx) > getFyOrder(bestM) ? r.monthIdx : bestM),
+              4
+            );
+            state.selectedMonthIdx = maxMonthIdx;
+
+            document.getElementById('dataSourceBadge').textContent = isExcel ? 'Excel (db)' : 'CSV (db)';
+            populateSlicers();
+            updateDashboard();
+
+            if (typeof window.saveDbToCloud === 'function') {
+              setUploadProgress(90, 'กำลังบันทึกข้อมูลล่าสุดขึ้นคลาวด์...', `${parsedRows.length.toLocaleString('en-US')} แถว`, 'active');
+              const saved = await window.saveDbToCloud(parsedRows, isExcel ? 'Excel (db)' : 'CSV (db)');
+              if (saved) {
+                setUploadProgress(
+                  100,
+                  'อัปเดตข้อมูลสำเร็จ (ซิงก์คลาวด์แล้ว)',
+                  `${file.name} • ${parsedRows.length.toLocaleString('en-US')} แถว • ล่าสุด ${state.selectedFY}`,
+                  'success'
+                );
+                showToast(`โหลดและบันทึกข้อมูลล่าสุด (${parsedRows.length.toLocaleString('en-US')} แถว) สำหรับทุกลิงก์เรียบร้อยแล้ว`);
+              } else {
+                setUploadProgress(
+                  100,
+                  'อัปเดตข้อมูลบนหน้าจอสำเร็จ',
+                  `${file.name} • ${parsedRows.length.toLocaleString('en-US')} แถว (โหมดใช้งานในหน้านี้)`,
+                  'success'
+                );
+                showToast(`โหลดข้อมูลจาก "${file.name}" (ชีท db: ${parsedRows.length.toLocaleString('en-US')} แถว) สำเร็จ`);
+              }
+            } else {
+              setUploadProgress(
+                100,
+                'อัปเดตข้อมูลสำเร็จ',
+                `${file.name} • ${parsedRows.length.toLocaleString('en-US')} แถว`,
+                'success'
+              );
+              showToast(`โหลดข้อมูลจาก "${file.name}" (ชีท db: ${parsedRows.length.toLocaleString('en-US')} แถว) สำเร็จ`);
+            }
+          } catch (err) {
+            const errMsg = err?.message || 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ';
+            setUploadProgress(100, 'อัปโหลดไม่สำเร็จ', errMsg, 'error');
+            showToast(`อัปโหลดไม่ผ่าน: ${errMsg}`, true);
+          }
+        };
+
+        reader.onerror = () => {
+          const readErr = 'เกิดข้อผิดพลาดในการอ่านไฟล์จากเครื่อง (ไฟล์อาจถูกเปิดค้างอยู่หรือมีขนาดใหญ่เกินหน่วยความจำ)';
+          setUploadProgress(100, 'อ่านไฟล์ไม่ได้', readErr, 'error');
+          showToast(readErr, true);
+        };
+
+        if (isExcel) {
+          reader.readAsArrayBuffer(file);
+        } else {
+          reader.readAsText(file, 'UTF-8');
+        }
+
+        e.target.value = '';
+      });
+
+      document.getElementById('resetSampleBtn').addEventListener('click', () => {
+        latestSessionDbSnapshot = null;
+        const rows = getInitialDbData();
+        const fys = sortFYLabels(rows.map((r) => r.fy));
+        const fy = fys[fys.length - 1] || 'FY2026';
+        const mIdx = rows.filter((r) => r.fy === fy).reduce(
+          (bestM, r) => (getFyOrder(r.monthIdx) > getFyOrder(bestM) ? r.monthIdx : bestM),
+          4
+        );
+
+        state.dbRows = rows;
+        state.isCustomData = rows.length > 0;
+        state.selectedFY = fy;
+        state.selectedMonthIdx = mIdx;
+        state.filters = {
+          subtrade: 'ALL',
+          areaSalesIn: 'ALL',
+          ssn: 'ALL',
+          province: 'ALL',
+          areaAccount: 'ALL',
+        };
+        document.getElementById('dataSourceBadge').textContent = rows.length > 0 ? 'Embedded DB' : 'Sample DB';
+        populateSlicers();
+        updateDashboard();
+        if (typeof window.saveDbToCloud === 'function') {
+          window.saveDbToCloud(rows, rows.length > 0 ? 'Embedded DB' : 'Sample DB');
+        }
+        showToast('รีเซ็ตกลับเป็นชุดข้อมูลเริ่มต้นเรียบร้อยแล้ว');
+      });
+
+      document.querySelectorAll('.nav-item').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sec = btn.getAttribute('data-section');
+          document.querySelectorAll('.nav-item').forEach((n) => {
+            n.className = 'nav-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-[#131f36] transition';
+          });
+          btn.className = 'nav-item w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-orange-500 text-white shadow-md shadow-orange-500/20 transition';
+
+          if (sec === 'dimensions') {
+            document.getElementById('areaSalesInBars')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } else if (sec === 'subtrade') {
+            document.getElementById('subtradeDonutSvg')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } else if (sec === 'table') {
+            document.getElementById('performanceTableBody')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          } else {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        });
+      });
+
+      document.getElementById('mobileNavToggle').addEventListener('click', () => {
+        const nav = document.getElementById('navMenu');
+        nav.classList.toggle('hidden');
+      });
+
+      document.getElementById('toggleModeInPlaceBtn')?.addEventListener('click', () => {
+        state.isViewerMode = !state.isViewerMode;
+        applyAccessModeUI();
+        showToast(state.isViewerMode ? 'เปลี่ยนเป็นมุมมองผู้ชม (Viewer) แล้ว' : 'เปลี่ยนเป็นมุมมองดูและอัปเดตข้อมูล (Admin) แล้ว');
+      });
+
+      document.getElementById('customBaseUrlInput')?.addEventListener('input', () => {
+        applyAccessModeUI();
+      });
+
+      document.getElementById('applyGitHubPagesUrlBtn')?.addEventListener('click', () => {
+        const userVal = String(document.getElementById('ghUsernameInput')?.value || '').trim().replace(/^@+/, '');
+        const repoVal = String(document.getElementById('ghRepoInput')?.value || '').trim().replace(/^\/+|\/+$/g, '');
+        const useRoot = Boolean(document.getElementById('ghUseIndexRootCheckbox')?.checked);
+        const baseInput = document.getElementById('customBaseUrlInput');
+        if (!userVal || !repoVal) {
+          showToast('กรุณากรอกทั้ง GitHub User และ Repo Name ก่อนครับ', true);
+          return;
+        }
+        if (baseInput) {
+          baseInput.value = useRoot
+            ? `https://${userVal}.github.io/${repoVal}/`
+            : `https://${userVal}.github.io/${repoVal}/branch_sales_dashboard_v3.html`;
+        }
+        applyAccessModeUI();
+        showToast('สร้างลิงก์ GitHub Pages เรียบร้อยแล้ว');
+      });
+
+      document.getElementById('copyViewerLinkBtn')?.addEventListener('click', () => {
+        const val = document.getElementById('viewerShareUrlInput')?.value || buildShareUrls().viewerUrl;
+        copyTextFallback(val, 'ลิงก์แชร์สำหรับผู้ชม (Viewer)');
+      });
+
+      document.getElementById('copyAdminLinkBtn')?.addEventListener('click', () => {
+        const val = document.getElementById('adminShareUrlInput')?.value || buildShareUrls().adminUrl;
+        copyTextFallback(val, 'ลิงก์สำหรับดูและอัปเดตข้อมูล');
+      });
+
+      document.getElementById('copyEmbeddedHtmlBtn')?.addEventListener('click', () => {
+        try {
+          const rowsToEmbed = Array.isArray(latestSessionDbSnapshot) && latestSessionDbSnapshot.length > 0
+            ? latestSessionDbSnapshot
+            : state.dbRows;
+          if (!Array.isArray(rowsToEmbed) || rowsToEmbed.length === 0) {
+            showToast('ไม่มีข้อมูลชีท db สำหรับฝังในโค้ด', true);
+            return;
+          }
+
+          const compactRecords = rowsToEmbed.map((r) => ({
+            fy: r.fy,
+            monthIdx: r.monthIdx,
+            subtrade: r.subtrade,
+            areaSalesIn: r.areaSalesIn,
+            ssn: r.ssn,
+            province: r.province,
+            areaAccount: r.areaAccount,
+            Result: r.actualSales,
+            Target: r.targetSales,
+          }));
+
+          // Build clean full HTML document starting strictly from <!DOCTYPE html> through </html>
+          const htmlRoot = document.documentElement ? document.documentElement.outerHTML : '';
+          const cleanedRoot = htmlRoot.replace(/<selection-tag>|<\/selection-tag>/g, '');
+          const fullHtml = '<!DOCTYPE html>\n' + cleanedRoot;
+          const markerStart = 'const EMBEDDED_DB_RECORDS = [';
+          const markerEnd = '];';
+          const startIdx = fullHtml.indexOf(markerStart);
+          const endIdx = startIdx !== -1 ? fullHtml.indexOf(markerEnd, startIdx) : -1;
+
+          let exportedHtml = fullHtml;
+          if (startIdx !== -1 && endIdx !== -1) {
+            const serialized = JSON.stringify(compactRecords);
+            exportedHtml =
+              fullHtml.slice(0, startIdx + markerStart.length) +
+              serialized +
+              fullHtml.slice(endIdx);
+          }
+
+          if (!exportedHtml.includes('<!DOCTYPE html>') || !exportedHtml.includes('</html>')) {
+            showToast('สร้างโค้ด HTML ไม่สมบูรณ์ กรุณาลองใหม่อีกครั้ง', true);
+            return;
+          }
+
+          const tempArea = document.createElement('textarea');
+          tempArea.value = exportedHtml;
+          tempArea.setAttribute('readonly', '');
+          tempArea.style.position = 'fixed';
+          tempArea.style.top = '0';
+          tempArea.style.left = '0';
+          tempArea.style.opacity = '0';
+          document.body.appendChild(tempArea);
+          tempArea.focus();
+          tempArea.select();
+          tempArea.setSelectionRange(0, tempArea.value.length);
+          const didCopy = document.execCommand('copy');
+          document.body.removeChild(tempArea);
+
+          if (!didCopy) {
+            showToast('เบราว์เซอร์บล็อกการคัดลอกอัตโนมัติ กรุณาลองกดปุ่มอีกครั้ง', true);
+            return;
+          }
+
+          showToast(`คัดลอกโค้ด HTML เต็มรูปแบบพร้อมข้อมูล (${compactRecords.length.toLocaleString('en-US')} แถว) แล้ว นำไปวางทับใน index.html บน GitHub ได้เลย`);
+        } catch (err) {
+          showToast(`คัดลอกโค้ดฝังข้อมูลไม่สำเร็จ: ${err.message}`, true);
+        }
+      });
+
+      window.addEventListener('resize', () => {
+        renderMonthlyTrajectory(getDimensionFilteredRows());
+      });
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      try {
+        if (state.dbRows.length > 0) {
+          document.getElementById('dataSourceBadge').textContent = 'Embedded DB';
+        }
+        const restoredWindowDb = restoreRowsFromWindowName();
+        if (restoredWindowDb && restoredWindowDb.rows.length > 0) {
+          latestSessionDbSnapshot = cloneDbRows(restoredWindowDb.rows);
+          const badge = document.getElementById('dataSourceBadge');
+          if (badge) badge.textContent = restoredWindowDb.sourceLabel;
+        }
+        applyLatestSessionSnapshotIfAvailable();
+        applyAccessModeUI();
+        populateSlicers();
+        bindEvents();
+        updateDashboard();
+      } catch (err) {
+        showToast(`เกิดข้อผิดพลาดในการเริ่มต้น Dashboard: ${err.message}`, true);
+      }
+    });
+  </script>
+</body>
+</html>
